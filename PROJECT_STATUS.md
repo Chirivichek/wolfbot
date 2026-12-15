@@ -49,7 +49,12 @@ Supabase (PostgreSQL)                или, в DryRun-режиме, session_bac
   готовый контекст для будущего LLM-обработчика. Расширенные метрики сессии:
   первый чаттер (`FirstChatterUsername`, флаг уходит в дельте ровно один раз),
   caps-сообщения (>70% букв в верхнем регистре, длина ≥ 4), сообщения с '?',
-  активность по часам UTC и мемы из `TRACKED_MEMES`.
+  активность по часам UTC и мемы из `TRACKED_MEMES`. Визуальные метрики для
+  фронта `/analytics`: «пульс эфира» по 5-минутным бакетам от старта сессии
+  (`TimelineBuckets`), «эмоциональный радар» из 5 категорий (`MoodStats`,
+  классификатор `ClassifyMood` — одно сообщение может попасть в несколько
+  категорий) и сообщения с упоминаниями @ник (`MentionsCount` сессии =
+  сообщения, `MentionsSent` зрителя = вхождения).
 - `Services/TwitchIrcListener.cs` — TCP/IRC-клиент на чистом BCL: авторизация
   (`PASS SCHMOOPIIE`/`NICK justinfanXXXXX` анонимно или `BOT_USERNAME`+`BOT_OAUTH_TOKEN`,
   если заданы), `CAP REQ :twitch.tv/tags` для IRCv3-тегов, `JOIN`, авто-`PONG`,
@@ -77,11 +82,13 @@ Supabase (PostgreSQL)                или, в DryRun-режиме, session_bac
 | `BotConfig` | Канал, URL/ключ Supabase, интервал flush, `AUTO_EXIT_WHEN_OFFLINE`, опциональный аккаунт бота (`BOT_USERNAME`/`BOT_OAUTH_TOKEN`), `TRACKED_MEMES`; чтение env + `.env` |
 | `TwitchChatMessage` | Входящее PRIVMSG: канал, логин, display-name, текст, время UTC, роли (broadcaster/moderator/subscriber), производные для !команд |
 | `IChatMessageHandler` | Контракт обработчика: `HandleAsync(message, sender, ct)`; сюда подключаются статистика, !команды, LLM |
-| `StatsMessageHandler` | Статистика сессии (зрители+символы+роли, слова, пик/мин), кольцевой буфер 30 сообщений, первый чаттер, caps/вопросы/часы UTC/мемы, живой лог; источник дельт/снимка для синка |
+| `StatsMessageHandler` | Статистика сессии (зрители+символы+роли, слова, пик/мин), кольцевой буфер 30 сообщений, первый чаттер, caps/вопросы/часы UTC/мемы, пульс эфира (5-мин бакеты), mood-радар, упоминания @ник, живой лог; источник дельт/снимка для синка |
 | `IChatSender` | Отправка PRIVMSG в канал; реализация в `TwitchIrcListener` (реальная или ReadOnly-лог) |
-| `ViewerSessionStats` | Ник, display-name, `MessageCount`/`CharacterCount`, sticky-роли, `FirstSeenUtc`/`LastSeenUtc`, счётчики отправленного; потокобезопасно (Interlocked) |
+| `ViewerSessionStats` | Ник, display-name, `MessageCount`/`CharacterCount`, `MentionsSent`, sticky-роли, `FirstSeenUtc`/`LastSeenUtc`, счётчики отправленного; потокобезопасно (Interlocked) |
 | `ViewerDeltaEntry` | Дельта зрителя с прошлого flush: сообщения, символы, display-name, роли, `IsFirstChatter`, `seen_at` (то, что уходит в batch-RPC) |
-| `StreamSessionSummary` | ID и дата сессии, канал, всего сообщений, уникальных чаттеров, пик/мин, топ слов (JSONB), первый чаттер, caps, вопросы, `hourly_activity`/`meme_counts` (JSONB) |
+| `TimelineBucket` | Один непустой 5-мин отрезок пульса: `MinuteOffset`, `TimestampUtc`, `Messages`, `UniqueChatters`, `TopWord` |
+| `MoodStats` | Эмоциональный радар сессии: `Laughter`, `Hype`, `Curiosity`, `Love`, `Copypasta` |
+| `StreamSessionSummary` | ID и дата сессии, канал, всего сообщений, уникальных чаттеров, пик/мин, топ слов (JSONB), первый чаттер, caps, вопросы, `hourly_activity`/`meme_counts` (JSONB), `TimelineBuckets`/`MoodStats`/`MentionsCount` |
 | `TwitchIrcListener` | Транспорт: подключение/переподключение к IRC, CAP REQ тегов, парсинг PRIVMSG+тегов, раздача обработчикам, отправка PRIVMSG |
 | `SupabaseSyncService` | PostgREST-вызовы RPC, DryRun-бэкап, пометка дельт только после успешной отправки |
 
@@ -96,7 +103,8 @@ Supabase (PostgreSQL)                или, в DryRun-режиме, session_bac
 - **`chat_stream_sessions`** — `id` (UUID сессии из приложения, PK), `channel`,
   `session_date`, `started_at`, `ended_at`, `total_messages`, `unique_chatters`,
   `peak_unique_chatters`, `top_words` (JSONB), `first_chatter_username`,
-  `caps_messages`, `questions_count`, `hourly_activity`/`meme_counts` (JSONB), timestamps.
+  `caps_messages`, `questions_count`, `hourly_activity`/`meme_counts` (JSONB),
+  `timeline_buckets`/`mood_stats` (JSONB), `mentions_count`, timestamps.
 - **RPC `record_viewer_activity_batch(p_channel, p_stream_date, p_seen_at, p_deltas)`** —
   основной путь бота: все дельты flush-а одним вызовом; атомарно прибавляет
   сообщения/символы/роли/display_name/`first_chat_count` (с блокировкой строки
@@ -113,6 +121,36 @@ Supabase (PostgreSQL)                или, в DryRun-режиме, session_bac
   стриков (недельные стримы, пропуск, повторный flush в тот же день).
 - RLS включён: чтение разрешено `anon/authenticated/service_role`, прямая запись —
   только `service_role`; RPC — `SECURITY DEFINER`, доступны по ключу бота.
+
+### JSONB-структуры для фронта `/analytics` (одна строка сессии = все графики)
+
+Фронт читает одну строку `chat_stream_sessions` одним запросом; дополнительные
+HTTP-запросы к боту не нужны (бот вообще не HTTP-сервер).
+
+- **`timeline_buckets`** — массив непустых 5-минутных бакетов от старта сессии,
+  сортировка по `minuteOffset` (пустые отрезки отсутствуют — достраивать нули на фронте):
+  ```json
+  [{"minuteOffset":0,"timestampUtc":"2026-01-01T18:00:00.0000000+00:00","messages":42,"uniqueChatters":9,"topWord":"вуф"},
+   {"minuteOffset":5,"timestampUtc":"2026-01-01T18:05:00.0000000+00:00","messages":87,"uniqueChatters":14,"topWord":"gg"}]
+  ```
+  `timestampUtc` — начало отрезка (`started_at + minuteOffset`); `topWord` — самое
+  популярное слово/мем/смайл отрезка (нормализация как у топ-слов; при равенстве
+  частот — первое по алфавиту; `null`, если значимых токенов не было) — подсветка пиков хайпа.
+- **`mood_stats`** — эмоциональный радар, счётчики сообщений по категориям
+  (одно сообщение может входить в несколько категорий, но не более раза в каждую):
+  ```json
+  {"laughter":12,"hype":30,"curiosity":8,"love":5,"copypasta":2}
+  ```
+  Правила: laughter — `хаха/ахах/kek/lul/кек/ору/😂/🤣/)))`;
+  hype — caps-сообщение (≥4 симв., >70% букв в верхнем регистре) или `gg/вау/omg/ура/!!!`;
+  curiosity — содержит `?` (в точности равен `questions_count`);
+  love — `<3/❤️/💜/💖/вуф/мяу/мило/красот/лучшая`; copypasta — длина > 100 символов.
+  Поиск маркеров — подстрокой по тексту в нижнем регистре.
+- **`mentions_count`** — число сообщений с хотя бы одним `@ник`
+  (регулярка `@[A-Za-z0-9_]{3,25}`; у зрителя отдельно `MentionsSent` — вхождения).
+- **`hourly_activity`** — `{"18":120,"19":450}` по часам UTC (только часы с активностью).
+- **`meme_counts`** — `{"вуф":14,"gg":40}` вхождения мемов из `TRACKED_MEMES` (только встретившиеся).
+- **`top_words`** — топ токенов сессии: `{"Kappa":42,"вуф":37,"gg":31}` (обрезка до 20 при отправке).
 
 ## Конфигурация
 
@@ -154,6 +192,10 @@ Supabase (PostgreSQL)                или, в DryRun-режиме, session_bac
 - [x] Расширенная аналитика сессии: первый чаттер, caps, вопросы, часы UTC, мемы
       (`TRACKED_MEMES` в конфиге); SQL проверен на PostgreSQL 16 (двойное применение
       + сценарий стриков), C#-метрики — тестом
+- [x] Визуальная аналитика сессии для `/analytics`: пульс эфира (5-мин бакеты
+      с топ-словом отрезка), эмоциональный радар (5 категорий), упоминания @ник;
+      SQL проверен на PostgreSQL 16 (двойное применение, старые 14-аргументные
+      вызовы работают через DEFAULT новых параметров, перегрузок нет), C# — тестом
 - [ ] Обработчик !команд (следующий шаг расширения, регистрируется в `Program.cs`)
 - [ ] LLM-обработчик ответов (следующий шаг; контекст — `StatsMessageHandler.RecentMessages`)
 - [ ] Выполнить `supabase_schema.sql` в своём Supabase-проекте
@@ -178,3 +220,9 @@ Supabase (PostgreSQL)                или, в DryRun-режиме, session_bac
 - Роли из тегов зависят от того, что прислал Twitch: анонимный justinfan получает
   теги после `CAP REQ` в обычном режиме; при пустых тегах broadcaster определяется
   по равенству логина каналу, moderator/subscriber остаются false.
+- Уточнения визуальных метрик: бакеты пульса выровнены от старта сессии
+  (не от круглых часов) и пустые отрезки не хранятся; `topWord` при равенстве
+  частот — первый по алфавиту (детерминированно, но не «самый эмоциональный»);
+  регулярка упоминаний по ТЗ ловит и фрагменты вида `@domain` в адресах почты —
+  `mentions_count` это сообщения, а не адресаты; длина для copypasta — в символах
+  .NET (эмодзи-суррогаты считаются за 2).

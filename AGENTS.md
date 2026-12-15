@@ -65,7 +65,10 @@
 - `Models/ChatStatsModels.cs` — `ViewerSessionStats`, `ViewerDeltaEntry`, `StreamSessionSummary`.
 - `Handlers/IChatMessageHandler.cs` + `Handlers/StatsMessageHandler.cs` — цепочка обработчиков;
   статистика, кольцевой буфер последних 30 сообщений, первый чаттер и расширенные
-  метрики сессии (caps, вопросы, часы UTC, мемы из `TRACKED_MEMES`) — в `StatsMessageHandler`.
+  метрики сессии (caps, вопросы, часы UTC, мемы из `TRACKED_MEMES`, пульс эфира
+  по 5-мин бакетам, mood-радар, упоминания @ник) — в `StatsMessageHandler`.
+  JSONB-контракты для фронта `/analytics` описаны в `PROJECT_STATUS.md`;
+  при смене сигнатуры `upsert_stream_session` старые перегрузки удалять `DROP FUNCTION`.
 - `Services/TwitchIrcListener.cs` — TCP/IRC-транспорт: CAP REQ тегов, парсинг PRIVMSG,
   раздача обработчикам, reconnect; реализует `IChatSender`.
 - `Services/IChatSender.cs` — отправка PRIVMSG; без бота — лог `[ReadOnly] ...`.

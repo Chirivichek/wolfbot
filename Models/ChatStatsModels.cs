@@ -14,6 +14,7 @@ public sealed class ViewerSessionStats
 {
     private long _messageCount;
     private long _characterCount;
+    private long _mentionsSent;
     private long _lastSyncedCount;
     private long _lastSyncedCharacterCount;
     private long _lastSeenUtcTicks;
@@ -52,6 +53,13 @@ public sealed class ViewerSessionStats
     public DateTimeOffset LastSeenUtc =>
         new(Interlocked.Read(ref _lastSeenUtcTicks), TimeSpan.Zero);
 
+    /// <summary>
+    /// Сколько упоминаний вида @ник отправил зритель за сессию
+    /// (вхождения @@: одно сообщение с двумя @ник даст +2 сюда,
+    /// а в сессионный MentionsCount — только +1 как сообщение с упоминанием).
+    /// </summary>
+    public long MentionsSent => Interlocked.Read(ref _mentionsSent);
+
     /// <summary>Последнее виденное отображаемое имя зрителя (тег display-name), иначе Username.</summary>
     public string DisplayName => Volatile.Read(ref _displayName);
 
@@ -75,6 +83,9 @@ public sealed class ViewerSessionStats
         }
         Interlocked.Exchange(ref _lastSeenUtcTicks, nowUtc.UtcTicks);
     }
+
+    /// <summary>Зафиксировать одно упоминание @ник в сообщении зрителя.</summary>
+    public void RecordMention() => Interlocked.Increment(ref _mentionsSent);
 
     /// <summary>
     /// Обновить авторские данные по свежему сообщению: актуальный display-name
@@ -188,6 +199,7 @@ public sealed record ViewerDeltaEntry(
 /// Итоговые (кумулятивные) данные зрителя за сессию — для локального бэкапа
 /// и расширенной аналитики на сайте.
 /// </summary>
+/// <param name="MentionsSent">Сколько упоминаний @ник отправил зритель за сессию (вхождения).</param>
 public sealed record ViewerTotalEntry(
     string Username,
     string DisplayName,
@@ -196,7 +208,52 @@ public sealed record ViewerTotalEntry(
     DateTimeOffset FirstSeenUtc,
     DateTimeOffset LastSeenUtc,
     bool IsSubscriber,
-    bool IsModerator);
+    bool IsModerator,
+    long MentionsSent);
+
+/// <summary>
+/// Один непустой 5-минутный бакет «пульса эфира» относительно старта сессии.
+/// В JSONB уходит объектами вида:
+/// {"minuteOffset": 15, "timestampUtc": "2026-01-01T18:15:00.0000000+00:00",
+///  "messages": 42, "uniqueChatters": 9, "topWord": "вуф"}
+/// Пустые бакеты не создаются: массив содержит только отрезки с активностью,
+/// фронт сам может достроить нули между ними по minuteOffset.
+/// </summary>
+/// <param name="MinuteOffset">Минута от старта сессии, кратная 5 (0, 5, 10, 15...).</param>
+/// <param name="TimestampUtc">Время начала бакета (StartedAtUtc + MinuteOffset).</param>
+/// <param name="Messages">Сообщений в этом 5-минутном отрезке.</param>
+/// <param name="UniqueChatters">Уникальных авторов сообщений в отрезке.</param>
+/// <param name="TopWord">Самое популярное значимое слово/мем/смайл отрезка
+/// (та же нормализация, что у топ-слов сессии; при равенстве — первое по алфавиту),
+/// null, если в отрезке не было токенов достаточной длины.</param>
+public sealed record TimelineBucket(
+    int MinuteOffset,
+    DateTimeOffset TimestampUtc,
+    int Messages,
+    int UniqueChatters,
+    string? TopWord);
+
+/// <summary>
+/// «Эмоциональный радар» стрима: сколько сообщений попало в каждую из 5 категорий
+/// настроения (одно сообщение может попасть в несколько категорий сразу,
+/// но не более одного раза в каждую). В JSONB:
+/// {"laughter": 12, "hype": 30, "curiosity": 8, "love": 5, "copypasta": 2}.
+/// </summary>
+/// <param name="Laughter">Смех/мемы: хаха, ахах, kek, lul, кек, ору, 😂, 🤣, )))</param>
+/// <param name="Hype">Хайп: caps-сообщение или gg, вау, omg, ура, !!!</param>
+/// <param name="Curiosity">Вопросы: содержит '?' (совпадает со счётчиком questions_count сессии).</param>
+/// <param name="Love">Милота/поддержка: &lt;3, ❤️, 💜, 💖, вуф, мяу, мило, красот, лучшая</param>
+/// <param name="Copypasta">Длинные пасты: длина сообщения больше 100 символов.</param>
+public sealed record MoodStats(
+    long Laughter,
+    long Hype,
+    long Curiosity,
+    long Love,
+    long Copypasta)
+{
+    /// <summary>Нулевой радар (сессия без сообщений).</summary>
+    public static MoodStats Empty => new(0, 0, 0, 0, 0);
+}
 
 /// <summary>
 /// Сводка по всей сессии стрима (один запуск приложения = одна сессия).
@@ -251,6 +308,22 @@ public sealed class StreamSessionSummary
     /// Присутствуют только мемы, встретившиеся за сессию хотя бы раз.
     /// </summary>
     public IReadOnlyDictionary<string, long> MemeCounts { get; init; } = new Dictionary<string, long>();
+
+    /// <summary>
+    /// «Пульс эфира»: непустые 5-минутные бакеты от старта сессии,
+    /// отсортированы по MinuteOffset. График на фронте строится одним запросом
+    /// из этой JSONB-колонки; пики хайпа подсвечиваются по TopWord бакета.
+    /// </summary>
+    public IReadOnlyList<TimelineBucket> TimelineBuckets { get; init; } = Array.Empty<TimelineBucket>();
+
+    /// <summary>«Эмоциональный радар»: счётчики 5 категорий настроения сообщений сессии.</summary>
+    public MoodStats MoodStats { get; init; } = MoodStats.Empty;
+
+    /// <summary>
+    /// Количество сообщений сессии, содержащих хотя бы одно упоминание вида @ник
+    /// (по вхождениям у отдельных зрителей см. ViewerSessionStats.MentionsSent).
+    /// </summary>
+    public long MentionsCount { get; init; }
 
     /// <summary>Кумулятивные данные по зрителям за сессию (для session_backup.json).</summary>
     public IReadOnlyList<ViewerTotalEntry> Viewers { get; init; } = Array.Empty<ViewerTotalEntry>();

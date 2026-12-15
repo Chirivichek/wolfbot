@@ -14,7 +14,10 @@
 --                              display_name, сколько раз был "первым в чате"
 --   2) chat_stream_sessions  — сводка по каждой сессии стрима (один запуск бота):
 --                              сообщения, уникальные, пик, топ слов, первый чаттер,
---                              caps/вопросы, активность по часам, счётчик мемов
+--                              caps/вопросы, активность по часам, счётчик мемов,
+--                              пульс эфира (5-мин бакеты), эмоциональный радар,
+--                              упоминания — всё, что нужно фронту /analytics
+--                              одним запросом из одной строки сессии
 --   3) record_viewer_activity_batch(p_channel, p_stream_date, p_seen_at, p_deltas)
 --                              — ОСНОВНОЙ RPC бота: все зрители flush-а одним
 --                                вызовом (1 HTTP-запрос вместо N)
@@ -102,6 +105,10 @@ create table if not exists public.chat_stream_sessions (
     questions_count         bigint      not null default 0 check (questions_count >= 0),     -- сообщений со знаком '?'
     hourly_activity         jsonb       not null default '{}'::jsonb,  -- {"18": 120, "19": 450} по часам UTC
     meme_counts             jsonb       not null default '{}'::jsonb,  -- вхождения мемов из TRACKED_MEMES
+    -- Визуальная аналитика для фронта /analytics (график пульса, радар настроения):
+    timeline_buckets        jsonb       not null default '[]'::jsonb,  -- [{"minuteOffset":0,"timestampUtc":"...","messages":42,"uniqueChatters":9,"topWord":"вуф"},...] непустые 5-мин отрезки от старта
+    mood_stats              jsonb       not null default '{}'::jsonb,  -- {"laughter":12,"hype":30,"curiosity":8,"love":5,"copypasta":2}
+    mentions_count          bigint      not null default 0 check (mentions_count >= 0),  -- сообщений с @упоминанием
     created_at              timestamptz not null default now(),
     updated_at              timestamptz not null default now()
 );
@@ -112,9 +119,19 @@ alter table public.chat_stream_sessions add column if not exists caps_messages  
 alter table public.chat_stream_sessions add column if not exists questions_count        bigint not null default 0 check (questions_count >= 0);
 alter table public.chat_stream_sessions add column if not exists hourly_activity        jsonb  not null default '{}'::jsonb;
 alter table public.chat_stream_sessions add column if not exists meme_counts            jsonb  not null default '{}'::jsonb;
+alter table public.chat_stream_sessions add column if not exists timeline_buckets       jsonb  not null default '[]'::jsonb;
+alter table public.chat_stream_sessions add column if not exists mood_stats             jsonb  not null default '{}'::jsonb;
+alter table public.chat_stream_sessions add column if not exists mentions_count         bigint not null default 0 check (mentions_count >= 0);
 
 comment on table public.chat_stream_sessions is
-    'Сводка по каждой сессии стрима (один запуск twitch-chat-tracker): сообщения, уникальные и пик чаттеров, топ слов, первый чаттер, caps/вопросы, часы и мемы в JSONB.';
+    'Сводка по каждой сессии стрима (один запуск twitch-chat-tracker): сообщения, уникальные и пик чаттеров, топ слов, первый чаттер, caps/вопросы, часы и мемы, пульс эфира (5-мин бакеты), эмоциональный радар и упоминания в JSONB — вся визуальная аналитика /analytics в одной строке.';
+
+comment on column public.chat_stream_sessions.timeline_buckets is
+    'Массив непустых 5-минутных бакетов от старта сессии [{minuteOffset,timestampUtc,messages,uniqueChatters,topWord}], сортировка по minuteOffset.';
+comment on column public.chat_stream_sessions.mood_stats is
+    'Эмоциональный радар стрима {laughter,hype,curiosity,love,copypasta}: сообщения по категориям (одно сообщение может попасть в несколько).';
+comment on column public.chat_stream_sessions.mentions_count is
+    'Сколько сообщений сессии содержат хотя бы одно упоминание @ник.';
 
 create index if not exists chat_stream_sessions_date_idx
     on public.chat_stream_sessions (session_date desc);
@@ -300,8 +317,13 @@ comment on function public.record_viewer_activity(text, text, text, integer, big
 -- ----------------------------------------------------------------------------
 -- 5) RPC: upsert сводки сессии стрима
 -- ----------------------------------------------------------------------------
--- Аналогично: сначала удаляем старую сигнатуру (10 аргументов), чтобы не плодить перегрузки.
+-- Аналогично: сначала удаляем СТАРЫЕ сигнатуры (10 и 14 аргументов версий прошлых
+-- схем), чтобы не плодить перегрузки, от которых страдает разрешение имён в PostgREST.
+-- У новой версии последние три параметра — с DEFAULT, поэтому старые вызовы
+-- с 14 аргументами (без пульса/радара/упоминаний) продолжают работать:
+-- новые колонки просто получат значения по умолчанию.
 drop function if exists public.upsert_stream_session(uuid, text, date, timestamptz, timestamptz, bigint, integer, integer, jsonb);
+drop function if exists public.upsert_stream_session(uuid, text, date, timestamptz, timestamptz, bigint, integer, integer, jsonb, text, bigint, bigint, jsonb, jsonb);
 
 create or replace function public.upsert_stream_session(
     p_session_id              uuid,
@@ -317,7 +339,12 @@ create or replace function public.upsert_stream_session(
     p_caps_messages           bigint,
     p_questions_count         bigint,
     p_hourly_activity         jsonb,
-    p_meme_counts             jsonb
+    p_meme_counts             jsonb,
+    -- Визуальная аналитика (добавлены в конце с DEFAULT = обратная совместимость
+    -- со старыми 14-аргументными вызовами, в том числе из C# старых версий).
+    p_timeline_buckets        jsonb  default '[]'::jsonb,
+    p_mood_stats              jsonb  default '{}'::jsonb,
+    p_mentions_count          bigint default 0
 )
 returns void
 language plpgsql
@@ -329,14 +356,17 @@ begin
         id, channel, session_date, started_at, ended_at,
         total_messages, unique_chatters, peak_unique_chatters, top_words,
         first_chatter_username, caps_messages, questions_count,
-        hourly_activity, meme_counts
+        hourly_activity, meme_counts,
+        timeline_buckets, mood_stats, mentions_count
     ) values (
         p_session_id, p_channel, p_session_date, p_started_at, p_ended_at,
         coalesce(p_total_messages, 0), coalesce(p_unique_chatters, 0),
         coalesce(p_peak_unique_chatters, 0), coalesce(p_top_words, '{}'::jsonb),
         p_first_chatter_username, coalesce(p_caps_messages, 0),
         coalesce(p_questions_count, 0),
-        coalesce(p_hourly_activity, '{}'::jsonb), coalesce(p_meme_counts, '{}'::jsonb)
+        coalesce(p_hourly_activity, '{}'::jsonb), coalesce(p_meme_counts, '{}'::jsonb),
+        coalesce(p_timeline_buckets, '[]'::jsonb), coalesce(p_mood_stats, '{}'::jsonb),
+        coalesce(p_mentions_count, 0)
     )
     on conflict (id) do update set
         channel                 = excluded.channel,
@@ -352,12 +382,15 @@ begin
         questions_count         = excluded.questions_count,
         hourly_activity         = excluded.hourly_activity,
         meme_counts             = excluded.meme_counts,
+        timeline_buckets        = excluded.timeline_buckets,
+        mood_stats              = excluded.mood_stats,
+        mentions_count          = excluded.mentions_count,
         updated_at              = now();
 end;
 $$;
 
-comment on function public.upsert_stream_session(uuid, text, date, timestamptz, timestamptz, bigint, integer, integer, jsonb, text, bigint, bigint, jsonb, jsonb) is
-    'Создаёт или обновляет сводку сессии стрима по её id, включая расширенную аналитику (первый чаттер, caps, вопросы, часы, мемы).';
+comment on function public.upsert_stream_session(uuid, text, date, timestamptz, timestamptz, bigint, integer, integer, jsonb, text, bigint, bigint, jsonb, jsonb, jsonb, jsonb, bigint) is
+    'Создаёт или обновляет сводку сессии стрима по её id, включая расширенную и визуальную аналитику (пульс эфира, эмоциональный радар, упоминания). Последние 3 параметра с DEFAULT — старые вызовы без них работают.';
 
 -- ----------------------------------------------------------------------------
 -- 6) Права доступа и RLS
@@ -409,7 +442,7 @@ grant execute on function public.record_viewer_activity_batch(text, date, timest
     to anon, authenticated, service_role;
 grant execute on function public.record_viewer_activity(text, text, text, integer, bigint, boolean, boolean, boolean, date, timestamptz)
     to anon, authenticated, service_role;
-grant execute on function public.upsert_stream_session(uuid, text, date, timestamptz, timestamptz, bigint, integer, integer, jsonb, text, bigint, bigint, jsonb, jsonb)
+grant execute on function public.upsert_stream_session(uuid, text, date, timestamptz, timestamptz, bigint, integer, integer, jsonb, text, bigint, bigint, jsonb, jsonb, jsonb, jsonb, bigint)
     to anon, authenticated, service_role;
 
 -- ----------------------------------------------------------------------------
@@ -431,6 +464,14 @@ grant execute on function public.upsert_stream_session(uuid, text, date, timesta
 -- Последние сессии с расширенной аналитикой:
 --   select session_date, channel, total_messages, unique_chatters, peak_unique_chatters,
 --          first_chatter_username, caps_messages, questions_count, hourly_activity, meme_counts, top_words
+--   from public.chat_stream_sessions order by started_at desc limit 10;
+--
+-- Данные для графиков /analytics (одна строка сессии — без дополнительных запросов):
+--   select session_date,
+--          timeline_buckets,           -- [{minuteOffset,timestampUtc,messages,uniqueChatters,topWord}] график пульса эфира
+--          mood_stats,                 -- {laughter,hype,curiosity,love,copypasta} эмоциональный радар
+--          mentions_count,
+--          hourly_activity, meme_counts, top_words
 --   from public.chat_stream_sessions order by started_at desc limit 10;
 --
 -- ----------------------------------------------------------------------------

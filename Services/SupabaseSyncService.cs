@@ -18,7 +18,8 @@ namespace TwitchChatTracker.Services;
 ///                           p_ended_at, p_total_messages, p_unique_chatters,
 ///                           p_peak_unique_chatters, p_top_words,
 ///                           p_first_chatter_username, p_caps_messages,
-///                           p_questions_count, p_hourly_activity, p_meme_counts)
+///                           p_questions_count, p_hourly_activity, p_meme_counts,
+///                           p_timeline_buckets, p_mood_stats, p_mentions_count)
 ///
 /// Если Supabase не настроен (DryRun) — ничего не отправляется, сводка пишется
 /// в session_backup.json. Исключений наружу не бросает: любая сетевая ошибка
@@ -103,7 +104,25 @@ public sealed class SupabaseSyncService : IDisposable
                 ["p_caps_messages"] = summary.CapsMessages,
                 ["p_questions_count"] = summary.QuestionsCount,
                 ["p_hourly_activity"] = summary.HourlyActivity,
-                ["p_meme_counts"] = summary.MemeCounts
+                ["p_meme_counts"] = summary.MemeCounts,
+                // «Пульс эфира» для графика на фронте: ключи camelCase ровно как в спецификации JSONB.
+                ["p_timeline_buckets"] = summary.TimelineBuckets.Select(bucket => new Dictionary<string, object?>
+                {
+                    ["minuteOffset"] = bucket.MinuteOffset,
+                    ["timestampUtc"] = bucket.TimestampUtc.ToString("o"),
+                    ["messages"] = bucket.Messages,
+                    ["uniqueChatters"] = bucket.UniqueChatters,
+                    ["topWord"] = bucket.TopWord
+                }).ToList(),
+                ["p_mood_stats"] = new Dictionary<string, object?>
+                {
+                    ["laughter"] = summary.MoodStats.Laughter,
+                    ["hype"] = summary.MoodStats.Hype,
+                    ["curiosity"] = summary.MoodStats.Curiosity,
+                    ["love"] = summary.MoodStats.Love,
+                    ["copypasta"] = summary.MoodStats.Copypasta
+                },
+                ["p_mentions_count"] = summary.MentionsCount
             }, cancellationToken).ConfigureAwait(false);
 
             statsHandler.MarkDeltasSynced(deltas);
@@ -155,6 +174,9 @@ public sealed class SupabaseSyncService : IDisposable
                     summary.QuestionsCount,
                     summary.HourlyActivity,
                     summary.MemeCounts,
+                    summary.TimelineBuckets,
+                    summary.MoodStats,
+                    summary.MentionsCount,
                     summary.Viewers
                 },
                 flushedDeltas = deltas

@@ -1,8 +1,25 @@
 using System.Collections.Concurrent;
+using System.Text.RegularExpressions;
 using TwitchChatTracker.Models;
 using TwitchChatTracker.Services;
 
 namespace TwitchChatTracker.Handlers;
+
+/// <summary>
+/// Категории «эмоционального радара» одного сообщения. Флаги, а не enum-значение:
+/// сообщение одновременно может быть смешным, хайповым и вопросом.
+/// См. StatsMessageHandler.ClassifyMood.
+/// </summary>
+[Flags]
+public enum MoodCategory
+{
+    None = 0,
+    Laughter = 1 << 0,
+    Hype = 1 << 1,
+    Curiosity = 1 << 2,
+    Love = 1 << 3,
+    Copypasta = 1 << 4
+}
 
 /// <summary>
 /// Первый обработчик сообщений: вся статистика сессии, ранее жившая
@@ -11,7 +28,10 @@ namespace TwitchChatTracker.Handlers;
 /// сообщения и символы по зрителям (с ролями и display-name), уникальных
 /// чаттеров, пик в минуту, топ слов/смайлов, а также расширенные метрики
 /// сессии: первого чаттера, caps-сообщения, вопросы, активность по часам
-/// UTC и вхождения мемов из TRACKED_MEMES.
+/// UTC и вхождения мемов из TRACKED_MEMES, а также визуальные метрики для
+/// фронта /analytics: «пульс эфира» по 5-минутным бакетам от старта сессии
+/// (сообщения, уникальные, топ-слово отрезка), «эмоциональный радар» из 5
+/// категорий и число сообщений с упоминаниями @ник.
 ///
 /// Дополнительно ведёт кольцевой буфер последних сообщений чата
 /// (<see cref="RecentMessages"/>, по умолчанию 30) — готовый контекст
@@ -51,9 +71,28 @@ public sealed class StatsMessageHandler : IChatMessageHandler
     private readonly ConcurrentDictionary<int, long> _hourlyActivity =
         new();
 
+    // Упоминания вида @ник: логин 3-25 символов [a-zA-Z0-9_].
+    private static readonly Regex MentionRegex = new("@[A-Za-z0-9_]{3,25}", RegexOptions.Compiled);
+
+    // Маркеры настроения ищутся по тексту в нижнем регистре (подстрокой).
+    private static readonly string[] LaughterMarkers =
+        { "хаха", "ахах", "kek", "lul", "кек", "ору", "😂", "🤣", ")))" };
+    private static readonly string[] HypeMarkers = { "gg", "вау", "omg", "ура", "!!!" };
+    private static readonly string[] LoveMarkers =
+        { "<3", "❤️", "💜", "💖", "вуф", "мяу", "мило", "красот", "лучшая" };
+
+    // «Пульс эфира»: 5-минутные бакеты от старта сессии -> аккумулятор.
+    private readonly ConcurrentDictionary<int, TimelineBucketAccumulator> _timelineBuckets = new();
+
     private long _totalMessages;
     private long _capsMessages;
     private long _questionsCount;
+    private long _mentionsCount;
+    private long _moodLaughter;
+    private long _moodHype;
+    private long _moodCuriosity;
+    private long _moodLove;
+    private long _moodCopypasta;
     private int _peakUniqueChatters;
     private int _firstChatterRecorded;
     private string? _firstChatterUsername;
@@ -132,8 +171,21 @@ public sealed class StatsMessageHandler : IChatMessageHandler
         var viewers = _viewers.Values
             .Select(v => new ViewerTotalEntry(
                 v.Username, v.DisplayName, v.MessageCount, v.CharacterCount,
-                v.FirstSeenUtc, v.LastSeenUtc, v.IsSubscriber, v.IsModerator))
+                v.FirstSeenUtc, v.LastSeenUtc, v.IsSubscriber, v.IsModerator, v.MentionsSent))
             .OrderByDescending(v => v.MessageCount)
+            .ToList();
+
+        var timelineBuckets = _timelineBuckets.Values
+            .OrderBy(b => b.MinuteOffset)
+            .Select(b => new TimelineBucket(
+                MinuteOffset: b.MinuteOffset,
+                TimestampUtc: StartedAtUtc.AddMinutes(b.MinuteOffset),
+                Messages: Volatile.Read(ref b.Messages),
+                UniqueChatters: b.Users.Count,
+                TopWord: b.Words
+                    .OrderByDescending(kv => kv.Value)
+                    .ThenBy(kv => kv.Key, StringComparer.Ordinal)
+                    .FirstOrDefault().Key))
             .ToList();
 
         // Ключи часов — без ведущих нулей ("18", как в примере {"18": 120}).
@@ -155,7 +207,15 @@ public sealed class StatsMessageHandler : IChatMessageHandler
             CapsMessages = CapsMessages,
             QuestionsCount = QuestionsCount,
             HourlyActivity = hourlyActivity,
-            MemeCounts = _memeCounts.ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.Ordinal)
+            MemeCounts = _memeCounts.ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.Ordinal),
+            TimelineBuckets = timelineBuckets,
+            MoodStats = new MoodStats(
+                Laughter: Interlocked.Read(ref _moodLaughter),
+                Hype: Interlocked.Read(ref _moodHype),
+                Curiosity: Interlocked.Read(ref _moodCuriosity),
+                Love: Interlocked.Read(ref _moodLove),
+                Copypasta: Interlocked.Read(ref _moodCopypasta)),
+            MentionsCount = Interlocked.Read(ref _mentionsCount)
         };
     }
 
@@ -230,6 +290,9 @@ public sealed class StatsMessageHandler : IChatMessageHandler
         CountMemes(message.Message);
         TrackMinuteBucket(message.Username, nowUtc);
         TrackSessionMetrics(message, nowUtc);
+        TrackTimelineBucket(message, nowUtc);
+        TrackMood(message);
+        TrackMentions(message, stats);
         AddToRecentBuffer(message);
 
         Console.WriteLine($"[{nowUtc.ToLocalTime():HH:mm:ss}] <{message.Username}>: {message.Message}");
@@ -260,6 +323,19 @@ public sealed class StatsMessageHandler : IChatMessageHandler
     /// <summary>Считать частоту слов/смайлов: токены длиннее 1 символа, без ссылок.</summary>
     private void CountWords(string message)
     {
+        foreach (var key in GetCountedTokens(message))
+        {
+            _wordCounts.AddOrUpdate(key, 1, (_, count) => count + 1);
+        }
+    }
+
+    /// <summary>
+    /// Токены, участвующие в частотных словарях (сессия и бакеты пульса — одна нормализация):
+    /// длина от 2 символов, без ссылок; чисто буквенные — в нижнем регистре
+    /// ("GG" и "gg" — одно слово), смайлы Twitch (Kappa, LUL) и эмодзи — как есть.
+    /// </summary>
+    private static IEnumerable<string> GetCountedTokens(string message)
+    {
         foreach (var rawToken in message.Split(' ', StringSplitOptions.RemoveEmptyEntries))
         {
             var token = rawToken.Trim();
@@ -270,11 +346,130 @@ public sealed class StatsMessageHandler : IChatMessageHandler
                 continue;
             }
 
-            // Чисто буквенные токены нормализуем в нижний регистр ("GG" и "gg" — одно слово),
-            // смайлы Twitch (Kappa, LUL) и эмодзи считаем как есть.
-            var key = token.All(char.IsLetter) ? token.ToLowerInvariant() : token;
-            _wordCounts.AddOrUpdate(key, 1, (_, count) => count + 1);
+            yield return token.All(char.IsLetter) ? token.ToLowerInvariant() : token;
         }
+    }
+
+    /// <summary>
+    /// Классифицировать сообщение по категориям настроения (можно несколько сразу).
+    /// Маркеры ищутся подстрокой по тексту в нижнем регистре; hype также засчитывает
+    /// caps-сообщение. Публичный статик — для тестов и возможного переиспользования.
+    /// </summary>
+    public static MoodCategory ClassifyMood(string text)
+    {
+        var lower = text.ToLowerInvariant();
+        var mood = MoodCategory.None;
+
+        if (LaughterMarkers.Any(marker => lower.Contains(marker)))
+        {
+            mood |= MoodCategory.Laughter;
+        }
+
+        if (IsCapsMessage(text) || HypeMarkers.Any(marker => lower.Contains(marker)))
+        {
+            mood |= MoodCategory.Hype;
+        }
+
+        if (text.Contains('?'))
+        {
+            mood |= MoodCategory.Curiosity;
+        }
+
+        if (LoveMarkers.Any(marker => lower.Contains(marker)))
+        {
+            mood |= MoodCategory.Love;
+        }
+
+        if (text.Length > 100)
+        {
+            mood |= MoodCategory.Copypasta;
+        }
+
+        return mood;
+    }
+
+    /// <summary>Прибавить сообщение ко всем категориям настроения, которые оно задело (по разу в каждую).</summary>
+    private void TrackMood(TwitchChatMessage message)
+    {
+        var mood = ClassifyMood(message.Message);
+        if (mood.HasFlag(MoodCategory.Laughter))
+        {
+            Interlocked.Increment(ref _moodLaughter);
+        }
+        if (mood.HasFlag(MoodCategory.Hype))
+        {
+            Interlocked.Increment(ref _moodHype);
+        }
+        if (mood.HasFlag(MoodCategory.Curiosity))
+        {
+            Interlocked.Increment(ref _moodCuriosity);
+        }
+        if (mood.HasFlag(MoodCategory.Love))
+        {
+            Interlocked.Increment(ref _moodLove);
+        }
+        if (mood.HasFlag(MoodCategory.Copypasta))
+        {
+            Interlocked.Increment(ref _moodCopypasta);
+        }
+    }
+
+    /// <summary>
+    /// Упоминания @ник: сессионный MentionsCount считает сообщения с упоминанием (раз за сообщение),
+    /// а MentionsSent зрителя — каждое вхождение (@bob @carol → +1 сессии и +2 зрителю).
+    /// </summary>
+    private void TrackMentions(TwitchChatMessage message, ViewerSessionStats stats)
+    {
+        var mentions = MentionRegex.Matches(message.Message).Count;
+        if (mentions == 0)
+        {
+            return;
+        }
+
+        for (var i = 0; i < mentions; i++)
+        {
+            stats.RecordMention();
+        }
+
+        Interlocked.Increment(ref _mentionsCount);
+    }
+
+    /// <summary>
+    /// Положить сообщение в его 5-минутный бакет пульса от старта сессии.
+    /// Сообщения с меткой раньше старта (рассинхрон часов Twitch/локальные) кладутся в бакет 0.
+    /// </summary>
+    private void TrackTimelineBucket(TwitchChatMessage message, DateTimeOffset nowUtc)
+    {
+        var minuteOffset = (int)((nowUtc - StartedAtUtc).TotalMinutes / 5) * 5;
+        if (minuteOffset < 0)
+        {
+            minuteOffset = 0;
+        }
+
+        var bucket = _timelineBuckets.GetOrAdd(
+            minuteOffset,
+            offset => new TimelineBucketAccumulator { MinuteOffset = offset });
+
+        Interlocked.Increment(ref bucket.Messages);
+        bucket.Users.TryAdd(message.Username, 0);
+        foreach (var key in GetCountedTokens(message.Message))
+        {
+            bucket.Words.AddOrUpdate(key, 1, (_, count) => count + 1);
+        }
+    }
+
+    /// <summary>Аккумулятор одного 5-минутного бакета пульса (потокобезопасный).</summary>
+    private sealed class TimelineBucketAccumulator
+    {
+        public required int MinuteOffset { get; init; }
+
+        public int Messages;
+
+        public ConcurrentDictionary<string, byte> Users { get; } =
+            new(StringComparer.OrdinalIgnoreCase);
+
+        public ConcurrentDictionary<string, long> Words { get; } =
+            new(StringComparer.Ordinal);
     }
 
     /// <summary>
