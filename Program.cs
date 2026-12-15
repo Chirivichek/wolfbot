@@ -18,6 +18,7 @@ Console.WriteLine(config.IsBotWriteEnabled
 Console.WriteLine(config.IsSupabaseConfigured
     ? $"Supabase: {config.SupabaseUrl} (режим отправки включён)"
     : "Supabase не настроен (SUPABASE_URL/SUPABASE_KEY пусты или шаблонные) — DryRun, пишем в session_backup.json");
+Console.WriteLine($"Отслеживаемые мемы (TRACKED_MEMES): {string.Join(", ", config.TrackedMemes)}");
 Console.WriteLine("Остановка: Ctrl+C (перед выходом будет финальная отправка статистики).");
 Console.WriteLine();
 
@@ -40,7 +41,8 @@ var startedAtUtc = DateTimeOffset.UtcNow;
 // Сюда, в массив IChatMessageHandler, добавляются новые обработчики —
 // !команды, будущий LLM-ответчик и т.д. — без изменения TwitchIrcListener:
 //   new IChatMessageHandler[] { statsHandler, new CommandHandler(...), new LlmHandler(...) }
-var statsHandler = new StatsMessageHandler(config.TwitchChannel, sessionId, startedAtUtc);
+var statsHandler = new StatsMessageHandler(
+    config.TwitchChannel, sessionId, startedAtUtc, trackedMemes: config.TrackedMemes);
 var listener = new TwitchIrcListener(
     config,
     new IChatMessageHandler[] { statsHandler });

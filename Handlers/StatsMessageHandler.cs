@@ -8,7 +8,10 @@ namespace TwitchChatTracker.Handlers;
 /// Первый обработчик сообщений: вся статистика сессии, ранее жившая
 /// внутри TwitchIrcListener. Слушатель теперь только доставляет сюда
 /// распарсенные сообщения, а этот класс считает:
-/// сообщения по зрителям, уникальных чаттеров, пик в минуту, топ слов/смайлов.
+/// сообщения и символы по зрителям (с ролями и display-name), уникальных
+/// чаттеров, пик в минуту, топ слов/смайлов, а также расширенные метрики
+/// сессии: первого чаттера, caps-сообщения, вопросы, активность по часам
+/// UTC и вхождения мемов из TRACKED_MEMES.
 ///
 /// Дополнительно ведёт кольцевой буфер последних сообщений чата
 /// (<see cref="RecentMessages"/>, по умолчанию 30) — готовый контекст
@@ -41,21 +44,51 @@ public sealed class StatsMessageHandler : IChatMessageHandler
     private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, byte>> _minuteBuckets =
         new(StringComparer.Ordinal);
 
+    // Расширенные метрики сессии для chat_stream_sessions.
+    private readonly HashSet<string> _trackedMemes;
+    private readonly ConcurrentDictionary<string, long> _memeCounts =
+        new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<int, long> _hourlyActivity =
+        new();
+
     private long _totalMessages;
+    private long _capsMessages;
+    private long _questionsCount;
     private int _peakUniqueChatters;
+    private int _firstChatterRecorded;
+    private string? _firstChatterUsername;
     private DateTimeOffset _lastSummaryPrintedUtc = DateTimeOffset.MinValue;
 
     public StatsMessageHandler(
         string channel,
         Guid sessionId,
         DateTimeOffset startedAtUtc,
-        int recentCapacity = DefaultRecentCapacity)
+        int recentCapacity = DefaultRecentCapacity,
+        IEnumerable<string>? trackedMemes = null)
     {
         Channel = channel.TrimStart('#').ToLowerInvariant();
         SessionId = sessionId;
         StartedAtUtc = startedAtUtc;
         _recentCapacity = Math.Clamp(recentCapacity, 1, 1000);
+        _trackedMemes = new HashSet<string>(
+            (trackedMemes ?? Array.Empty<string>())
+                .Select(m => m.Trim().ToLowerInvariant())
+                .Where(m => m.Length > 0),
+            StringComparer.Ordinal);
     }
+
+    /// <summary>Отслеживаемые мемы (TRACKED_MEMES) в нижнем регистре.</summary>
+    public IReadOnlyCollection<string> TrackedMemes => _trackedMemes;
+
+    /// <summary>
+    /// Ник зрителя, отправившего самое первое сообщение сессии ("первый в чате");
+    /// null, пока сообщений в сессии не было.
+    /// </summary>
+    public string? FirstChatterUsername => Volatile.Read(ref _firstChatterUsername);
+
+    public long CapsMessages => Interlocked.Read(ref _capsMessages);
+
+    public long QuestionsCount => Interlocked.Read(ref _questionsCount);
 
     /// <summary>Канал сессии стрима без '#'.</summary>
     public string Channel { get; }
@@ -97,9 +130,16 @@ public sealed class StatsMessageHandler : IChatMessageHandler
             .ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.Ordinal);
 
         var viewers = _viewers.Values
-            .Select(v => new ViewerTotalEntry(v.Username, v.MessageCount, v.FirstSeenUtc, v.LastSeenUtc))
+            .Select(v => new ViewerTotalEntry(
+                v.Username, v.DisplayName, v.MessageCount, v.CharacterCount,
+                v.FirstSeenUtc, v.LastSeenUtc, v.IsSubscriber, v.IsModerator))
             .OrderByDescending(v => v.MessageCount)
             .ToList();
+
+        // Ключи часов — без ведущих нулей ("18", как в примере {"18": 120}).
+        var hourlyActivity = _hourlyActivity
+            .OrderBy(kv => kv.Key)
+            .ToDictionary(kv => kv.Key.ToString(System.Globalization.CultureInfo.InvariantCulture), kv => kv.Value);
 
         return new StreamSessionSummary
         {
@@ -110,18 +150,43 @@ public sealed class StatsMessageHandler : IChatMessageHandler
             UniqueChatters = _viewers.Count,
             PeakUniqueChatters = Volatile.Read(ref _peakUniqueChatters),
             TopWords = topWords,
-            Viewers = viewers
+            Viewers = viewers,
+            FirstChatterUsername = FirstChatterUsername,
+            CapsMessages = CapsMessages,
+            QuestionsCount = QuestionsCount,
+            HourlyActivity = hourlyActivity,
+            MemeCounts = _memeCounts.ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.Ordinal)
         };
     }
 
-    /// <summary>Дельты сообщений, ещё не отправленные в Supabase.</summary>
-    public IReadOnlyList<ViewerDeltaEntry> GetPendingDeltas() =>
-        _viewers.Values
-            .Select(v => v.GetPendingDelta())
+    /// <summary>
+    /// Дельты сообщений, ещё не отправленные в Supabase.
+    /// Флаг IsFirstChatter выставляется здесь и только для самой первой
+    /// (ещё не синхронизированной) дельты первого зрителя сессии:
+    /// после успешного MarkSynced его LastSyncedCount > 0, и флаг больше не придёт.
+    /// </summary>
+    public IReadOnlyList<ViewerDeltaEntry> GetPendingDeltas()
+    {
+        var firstChatter = FirstChatterUsername;
+        return _viewers.Values
+            .Select(v =>
+            {
+                var delta = v.GetPendingDelta();
+                if (delta is null)
+                {
+                    return null;
+                }
+
+                var isFirstChatter = firstChatter is not null
+                    && string.Equals(delta.Username, firstChatter, StringComparison.OrdinalIgnoreCase)
+                    && v.LastSyncedCount == 0;
+                return delta with { IsFirstChatter = isFirstChatter };
+            })
             .Where(d => d is not null)
             .Select(d => d!)
             .OrderBy(d => d.Username, StringComparer.OrdinalIgnoreCase)
             .ToList();
+    }
 
     /// <summary>Отметить дельты как отправленные (вызывать только после успешной отправки).</summary>
     public void MarkDeltasSynced(IEnumerable<ViewerDeltaEntry> deltas)
@@ -130,7 +195,7 @@ public sealed class StatsMessageHandler : IChatMessageHandler
         {
             if (_viewers.TryGetValue(delta.Username, out var stats))
             {
-                stats.MarkSynced(delta.SyncedUpToTotal);
+                stats.MarkSynced(delta.SyncedUpToTotal, delta.SyncedUpToCharacters);
             }
         }
     }
@@ -149,12 +214,22 @@ public sealed class StatsMessageHandler : IChatMessageHandler
 
         var nowUtc = message.TimestampUtc;
 
+        // "Первый в чате": только самое первое сообщение сессии, ровно один раз
+        // (CAS-флаг защищает и на случай параллельных вызовов в будущем).
+        if (Interlocked.CompareExchange(ref _firstChatterRecorded, 1, 0) == 0)
+        {
+            Volatile.Write(ref _firstChatterUsername, message.Username);
+        }
+
         var stats = _viewers.GetOrAdd(message.Username, name => new ViewerSessionStats(name, nowUtc));
-        stats.RecordMessage(nowUtc);
+        stats.RecordMessage(nowUtc, message.Message.Length);
+        stats.UpdateAuthorInfo(message.DisplayName, message.IsSubscriber, message.IsModerator);
         Interlocked.Increment(ref _totalMessages);
 
         CountWords(message.Message);
+        CountMemes(message.Message);
         TrackMinuteBucket(message.Username, nowUtc);
+        TrackSessionMetrics(message, nowUtc);
         AddToRecentBuffer(message);
 
         Console.WriteLine($"[{nowUtc.ToLocalTime():HH:mm:ss}] <{message.Username}>: {message.Message}");
@@ -202,6 +277,91 @@ public sealed class StatsMessageHandler : IChatMessageHandler
         }
     }
 
+    /// <summary>
+    /// Сообщение преимущественно ЗАГЛАВНЫМИ буквами: длина текста не меньше 4 символов
+    /// и больше 70% букв — в верхнем регистре. Небуквенные символы в знаменатель не входят.
+    /// </summary>
+    public static bool IsCapsMessage(string text)
+    {
+        if (text.Length < 4)
+        {
+            return false;
+        }
+
+        var letters = 0;
+        var uppercase = 0;
+        foreach (var c in text)
+        {
+            if (!char.IsLetter(c))
+            {
+                continue;
+            }
+
+            letters++;
+            if (char.IsUpper(c))
+            {
+                uppercase++;
+            }
+        }
+
+        return letters > 0 && (double)uppercase / letters > 0.7;
+    }
+
+    /// <summary>
+    /// Подсчитать вхождения отслеживаемых мемов (TRACKED_MEMES) в сообщении:
+    /// по токенам, без учёта регистра и краевой пунктуации ("ВУФ!" → "вуф").
+    /// </summary>
+    private void CountMemes(string message)
+    {
+        if (_trackedMemes.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var rawToken in message.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var key = TrimTokenEdges(rawToken).ToLowerInvariant();
+            if (key.Length > 0 && _trackedMemes.Contains(key))
+            {
+                _memeCounts.AddOrUpdate(key, 1, (_, count) => count + 1);
+            }
+        }
+    }
+
+    /// <summary>Срезать с краёв токена всё, что не буква и не цифра (пунктуацию, эмодзи-обёртки).</summary>
+    private static string TrimTokenEdges(string token)
+    {
+        var start = 0;
+        var end = token.Length;
+        while (start < end && !char.IsLetterOrDigit(token[start]))
+        {
+            start++;
+        }
+        while (end > start && !char.IsLetterOrDigit(token[end - 1]))
+        {
+            end--;
+        }
+
+        return token[start..end];
+    }
+
+    /// <summary>Метрики сессии по одному сообщению: caps, вопросы и час UTC.</summary>
+    private void TrackSessionMetrics(TwitchChatMessage message, DateTimeOffset nowUtc)
+    {
+        if (IsCapsMessage(message.Message))
+        {
+            Interlocked.Increment(ref _capsMessages);
+        }
+
+        if (message.Message.Contains('?'))
+        {
+            Interlocked.Increment(ref _questionsCount);
+        }
+
+        var hourUtc = nowUtc.UtcDateTime.Hour;
+        _hourlyActivity.AddOrUpdate(hourUtc, 1, (_, count) => count + 1);
+    }
+
     /// <summary>Добавить зрителя в минутный бакет и обновить пик уникальных чаттеров.</summary>
     private void TrackMinuteBucket(string username, DateTimeOffset nowUtc)
     {
@@ -227,6 +387,7 @@ public sealed class StatsMessageHandler : IChatMessageHandler
             $"[Сводка] Сообщений за стрим: {snapshot.TotalMessages}, " +
             $"уникальных чаттеров: {snapshot.UniqueChatters}, " +
             $"пик/мин: {snapshot.PeakUniqueChatters}, " +
+            $"первый в чате: {snapshot.FirstChatterUsername ?? "—"}, " +
             $"топ: {string.Join(", ", snapshot.TopWords.Take(3).Select(kv => $"{kv.Key}×{kv.Value}"))}");
     }
 }

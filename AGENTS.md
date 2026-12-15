@@ -36,8 +36,13 @@
 - Статистика считается в оперативной памяти (`ConcurrentDictionary` в `StatsMessageHandler`;
   там же кольцевой буфер последних 30 сообщений для будущего LLM-контекста)
   и раз в `FLUSH_INTERVAL_SECONDS` (по умолчанию 120 с) сбрасывается в Supabase (PostgREST RPC).
-- Отправляются только дельты с прошлого успешного flush; при ошибке сети дельты
-  не помечаются отправленными и уйдут следующим flush-ем.
+- Отправляются только дельты с прошлого успешного flush одним batch-запросом
+  (`record_viewer_activity_batch`: сообщения, символы, display_name, роли,
+  is_first_chatter); при ошибке сети дельты не помечаются отправленными
+  и уйдут следующим flush-ем. Стрик в SQL считается по предыдущим стримам
+  канала из `chat_stream_sessions`, а не по календарным дням — при изменении
+  логики обязательно синхронно править `supabase_schema.sql` и тестировать
+  сценарий на PostgreSQL.
 - При обрыве — автоматическое переподключение с экспоненциальной паузой (1с → 60с),
   если `AUTO_EXIT_WHEN_OFFLINE=false`.
 - Ctrl+C: финальная отправка статистики отдельным токеном (15 с), плавное завершение.
@@ -59,7 +64,8 @@
 - `Models/TwitchChatMessage.cs` — входящее сообщение чата (+ роли из IRCv3-тегов, !команды).
 - `Models/ChatStatsModels.cs` — `ViewerSessionStats`, `ViewerDeltaEntry`, `StreamSessionSummary`.
 - `Handlers/IChatMessageHandler.cs` + `Handlers/StatsMessageHandler.cs` — цепочка обработчиков;
-  статистика и кольцевой буфер последних 30 сообщений живут в `StatsMessageHandler`.
+  статистика, кольцевой буфер последних 30 сообщений, первый чаттер и расширенные
+  метрики сессии (caps, вопросы, часы UTC, мемы из `TRACKED_MEMES`) — в `StatsMessageHandler`.
 - `Services/TwitchIrcListener.cs` — TCP/IRC-транспорт: CAP REQ тегов, парсинг PRIVMSG,
   раздача обработчикам, reconnect; реализует `IChatSender`.
 - `Services/IChatSender.cs` — отправка PRIVMSG; без бота — лог `[ReadOnly] ...`.

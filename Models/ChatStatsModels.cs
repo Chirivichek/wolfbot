@@ -5,18 +5,29 @@ namespace TwitchChatTracker.Models;
 /// Обновляется из многих потоков чтения IRC параллельно не может (чтение идёт
 /// одним потоком), но счётчики сделаны потокобезопасными через Interlocked,
 /// чтобы снимок можно было снимать в любой момент из фонового цикла синхронизации.
+///
+/// Помимо счётчиков сообщений здесь лежат последние известные авторские данные
+/// (display name, роли) и счётчик символов — они уходят в Supabase вместе
+/// с дельтой сообщений (см. ViewerDeltaEntry).
 /// </summary>
 public sealed class ViewerSessionStats
 {
     private long _messageCount;
+    private long _characterCount;
     private long _lastSyncedCount;
+    private long _lastSyncedCharacterCount;
     private long _lastSeenUtcTicks;
+
+    private string _displayName;
+    private volatile bool _isSubscriber;
+    private volatile bool _isModerator;
 
     public ViewerSessionStats(string username, DateTimeOffset firstSeenUtc)
     {
         Username = username;
         FirstSeenUtc = firstSeenUtc;
         _lastSeenUtcTicks = firstSeenUtc.UtcTicks;
+        _displayName = username;
     }
 
     /// <summary>Ник зрителя (Twitch отдаёт его в нижнем регистре).</summary>
@@ -25,8 +36,14 @@ public sealed class ViewerSessionStats
     /// <summary>Всего сообщений зрителя за эту сессию.</summary>
     public long MessageCount => Interlocked.Read(ref _messageCount);
 
+    /// <summary>Всего символов в сообщениях зрителя за эту сессию (длина текста сообщений).</summary>
+    public long CharacterCount => Interlocked.Read(ref _characterCount);
+
     /// <summary>Сколько из этих сообщений уже успешно отправлено в Supabase.</summary>
     public long LastSyncedCount => Interlocked.Read(ref _lastSyncedCount);
+
+    /// <summary>Сколько символов уже успешно отправлено в Supabase.</summary>
+    public long LastSyncedCharacterCount => Interlocked.Read(ref _lastSyncedCharacterCount);
 
     /// <summary>Время первого сообщения зрителя в этой сессии (UTC).</summary>
     public DateTimeOffset FirstSeenUtc { get; }
@@ -35,60 +52,151 @@ public sealed class ViewerSessionStats
     public DateTimeOffset LastSeenUtc =>
         new(Interlocked.Read(ref _lastSeenUtcTicks), TimeSpan.Zero);
 
-    /// <summary>Зафиксировать одно новое сообщение от зрителя.</summary>
-    public void RecordMessage(DateTimeOffset nowUtc)
+    /// <summary>Последнее виденное отображаемое имя зрителя (тег display-name), иначе Username.</summary>
+    public string DisplayName => Volatile.Read(ref _displayName);
+
+    /// <summary>
+    /// Зритель хоть раз в сессии писал с ролью подписчика (sticky: подписка
+    /// внутри одного стрима не отзывается, а сообщения без тегов не должны
+    /// "гасить" ранее увиденную роль).
+    /// </summary>
+    public bool IsSubscriber => _isSubscriber;
+
+    /// <summary>Зритель хоть раз в сессии писал с ролью модератора (sticky, см. IsSubscriber).</summary>
+    public bool IsModerator => _isModerator;
+
+    /// <summary>Зафиксировать одно новое сообщение: время, счётчик и его длину в символах.</summary>
+    public void RecordMessage(DateTimeOffset nowUtc, int characterCount)
     {
         Interlocked.Increment(ref _messageCount);
+        if (characterCount > 0)
+        {
+            Interlocked.Add(ref _characterCount, characterCount);
+        }
         Interlocked.Exchange(ref _lastSeenUtcTicks, nowUtc.UtcTicks);
+    }
+
+    /// <summary>
+    /// Обновить авторские данные по свежему сообщению: актуальный display-name
+    /// (последнее непустое значение) и sticky-флаги ролей.
+    /// </summary>
+    public void UpdateAuthorInfo(string displayName, bool isSubscriber, bool isModerator)
+    {
+        if (!string.IsNullOrWhiteSpace(displayName))
+        {
+            Volatile.Write(ref _displayName, displayName);
+        }
+
+        if (isSubscriber)
+        {
+            _isSubscriber = true;
+        }
+
+        if (isModerator)
+        {
+            _isModerator = true;
+        }
     }
 
     /// <summary>
     /// Неотправленная дельта (прирост с прошлого успешного flush).
     /// null, если новых сообщений с прошлого flush не было.
+    /// Поле IsFirstChatter здесь не выставляется: его заполняет StatsMessageHandler,
+    /// который знает первого зрителя сессии.
     /// </summary>
     public ViewerDeltaEntry? GetPendingDelta()
     {
         var total = MessageCount;
         var synced = LastSyncedCount;
-        return total > synced
-            ? new ViewerDeltaEntry(Username, total - synced, total, FirstSeenUtc, LastSeenUtc)
-            : null;
+        var totalChars = CharacterCount;
+        var syncedChars = LastSyncedCharacterCount;
+
+        if (total <= synced && totalChars <= syncedChars)
+        {
+            return null;
+        }
+
+        return new ViewerDeltaEntry(
+            Username: Username,
+            DisplayName: DisplayName,
+            MessageCountDelta: Math.Max(0, total - synced),
+            CharacterCountDelta: Math.Max(0, totalChars - syncedChars),
+            SyncedUpToTotal: total,
+            SyncedUpToCharacters: totalChars,
+            FirstSeenUtc: FirstSeenUtc,
+            LastSeenUtc: LastSeenUtc,
+            IsSubscriber: IsSubscriber,
+            IsModerator: IsModerator,
+            IsFirstChatter: false);
     }
 
-    /// <summary>Отметить, что сообщения вплоть до <paramref name="syncedUpToTotal"/> отправлены.</summary>
-    public void MarkSynced(long syncedUpToTotal)
+    /// <summary>Отметить, что сообщения и символы вплоть до указанных итогов отправлены.</summary>
+    public void MarkSynced(long syncedUpToTotal, long syncedUpToCharacters)
+    {
+        MarkSyncedCounter(ref _lastSyncedCount, syncedUpToTotal);
+        MarkSyncedCounter(ref _lastSyncedCharacterCount, syncedUpToCharacters);
+    }
+
+    private static void MarkSyncedCounter(ref long field, long syncedUpTo)
     {
         // Не даём счётчику двигаться назад, если между снимком и отправкой пришло ещё сообщений.
         long current;
         do
         {
-            current = Interlocked.Read(ref _lastSyncedCount);
-            if (syncedUpToTotal <= current)
+            current = Interlocked.Read(ref field);
+            if (syncedUpTo <= current)
             {
                 return;
             }
         }
-        while (Interlocked.CompareExchange(ref _lastSyncedCount, syncedUpToTotal, current) != current);
+        while (Interlocked.CompareExchange(ref field, syncedUpTo, current) != current);
     }
 }
 
 /// <summary>
-/// Прирост счётчика одного зрителя с прошлого flush — именно это уходит
-/// в RPC record_viewer_activity в Supabase.
+/// Прирост счётчиков одного зрителя с прошлого flush одним объектом —
+/// именно массив таких дельт уходит в batch-RPC record_viewer_activity_batch:
+/// { username, display_name, message_delta, chars_delta,
+///   is_subscriber, is_moderator, is_first_chatter, seen_at }.
 /// </summary>
+/// <param name="Username">Логин зрителя.</param>
+/// <param name="DisplayName">Актуальное отображаемое имя на момент снимка.</param>
+/// <param name="MessageCountDelta">Новые сообщения с прошлого flush.</param>
+/// <param name="CharacterCountDelta">Новые символы (суммарная длина новых сообщений) с прошлого flush.</param>
+/// <param name="SyncedUpToTotal">Итог сообщений за сессию на момент снимка (для MarkSynced).</param>
+/// <param name="SyncedUpToCharacters">Итог символов за сессию на момент снимка (для MarkSynced).</param>
+/// <param name="FirstSeenUtc">Первое сообщение зрителя в этой сессии (UTC).</param>
+/// <param name="LastSeenUtc">Последнее сообщение зрителя в этой сессии (UTC) — уходит как seen_at.</param>
+/// <param name="IsSubscriber">Sticky-роль подписчика за сессию.</param>
+/// <param name="IsModerator">Sticky-роль модератора за сессию.</param>
+/// <param name="IsFirstChatter">Зритель — первый в этой сессии; выставляется ровно один раз,
+/// в первую успешную синхронизацию его дельты (см. StatsMessageHandler).</param>
 public sealed record ViewerDeltaEntry(
     string Username,
+    string DisplayName,
     long MessageCountDelta,
+    long CharacterCountDelta,
     long SyncedUpToTotal,
+    long SyncedUpToCharacters,
     DateTimeOffset FirstSeenUtc,
-    DateTimeOffset LastSeenUtc);
+    DateTimeOffset LastSeenUtc,
+    bool IsSubscriber,
+    bool IsModerator,
+    bool IsFirstChatter);
 
-/// <summary>Итоговые (кумулятивные) данные зрителя за сессию — для локального бэкапа.</summary>
+/// <summary>
+/// Итоговые (кумулятивные) данные зрителя за сессию — для локального бэкапа
+/// и расширенной аналитики на сайте.
+/// </summary>
 public sealed record ViewerTotalEntry(
     string Username,
+    string DisplayName,
     long MessageCount,
+    long CharacterCount,
     DateTimeOffset FirstSeenUtc,
-    DateTimeOffset LastSeenUtc);
+    DateTimeOffset LastSeenUtc,
+    bool IsSubscriber,
+    bool IsModerator);
 
 /// <summary>
 /// Сводка по всей сессии стрима (один запуск приложения = одна сессия).
@@ -119,6 +227,30 @@ public sealed class StreamSessionSummary
 
     /// <summary>Топ слов / смайлов / мемов за сессию: токен -> количество.</summary>
     public IReadOnlyDictionary<string, long> TopWords { get; init; } = new Dictionary<string, long>();
+
+    /// <summary>
+    /// Ник зрителя, отправившего самое первое сообщение сессии ("первый в чате",
+    /// ему в Supabase прибавляется first_chat_count); null, пока сообщений не было.
+    /// </summary>
+    public string? FirstChatterUsername { get; init; }
+
+    /// <summary>Сообщений преимущественно ЗАГЛАВНЫМИ буквами (длина ≥ 4, >70% букв в верхнем регистре).</summary>
+    public long CapsMessages { get; init; }
+
+    /// <summary>Сообщений, содержащих знак вопроса '?'.</summary>
+    public long QuestionsCount { get; init; }
+
+    /// <summary>
+    /// Распределение сообщений по часам UTC: ключ — час "0".."23" без ведущих нулей
+    /// (как в примере {"18": 120, "19": 450}), присутствуют только часы с активностью.
+    /// </summary>
+    public IReadOnlyDictionary<string, long> HourlyActivity { get; init; } = new Dictionary<string, long>();
+
+    /// <summary>
+    /// Вхождения фирменных мемов из настройки TRACKED_MEMES: мем (lower-case) -> количество.
+    /// Присутствуют только мемы, встретившиеся за сессию хотя бы раз.
+    /// </summary>
+    public IReadOnlyDictionary<string, long> MemeCounts { get; init; } = new Dictionary<string, long>();
 
     /// <summary>Кумулятивные данные по зрителям за сессию (для session_backup.json).</summary>
     public IReadOnlyList<ViewerTotalEntry> Viewers { get; init; } = Array.Empty<ViewerTotalEntry>();

@@ -11,11 +11,14 @@ namespace TwitchChatTracker.Services;
 /// Отправка накопленной статистики в Supabase через PostgREST (стандартный HttpClient,
 /// без сторонних SDK — важно для Termux).
 ///
-/// Вызываются RPC-функции из supabase_schema.sql:
-///  - record_viewer_activity(p_username, p_message_delta, p_stream_date, p_seen_at)
+/// Вызываются RPC-функции из supabase_schema.sql (ровно два POST на flush):
+///  - record_viewer_activity_batch(p_channel, p_stream_date, p_seen_at, p_deltas)
+///    одним запросом за всех зрителей с дельтами за интервал;
 ///  - upsert_stream_session(p_session_id, p_channel, p_session_date, p_started_at,
 ///                           p_ended_at, p_total_messages, p_unique_chatters,
-///                           p_peak_unique_chatters, p_top_words)
+///                           p_peak_unique_chatters, p_top_words,
+///                           p_first_chatter_username, p_caps_messages,
+///                           p_questions_count, p_hourly_activity, p_meme_counts)
 ///
 /// Если Supabase не настроен (DryRun) — ничего не отправляется, сводка пишется
 /// в session_backup.json. Исключений наружу не бросает: любая сетевая ошибка
@@ -60,19 +63,30 @@ public sealed class SupabaseSyncService : IDisposable
         {
             var streamDate = summary.StartedAtUtc.UtcDateTime.ToString("yyyy-MM-dd");
 
-            // TODO(масштаб): при очень большом чате отправка по одному RPC на зрителя
-            // может быть медленной. Тогда стоит добавить batch-RPC, принимающий
-            // jsonb-массив дельт за один запрос (см. комментарий в supabase_schema.sql).
-            foreach (var delta in deltas)
+            // Все зрители одним batch-запросом (раньше был POST на каждого).
+            // Внутри функции дата предыдущего стрима канала считается по уже
+            // сохранённым сессиям (< текущей), поэтому порядок вызовов не критичен,
+            // но зрителей шлём первыми, сессию — следом (как раньше).
+            var payloadDeltas = deltas.Select(delta => new Dictionary<string, object?>
             {
-                await CallRpcAsync("record_viewer_activity", new Dictionary<string, object?>
-                {
-                    ["p_username"] = delta.Username.ToLowerInvariant(),
-                    ["p_message_delta"] = delta.MessageCountDelta,
-                    ["p_stream_date"] = streamDate,
-                    ["p_seen_at"] = delta.LastSeenUtc.ToString("o")
-                }, cancellationToken).ConfigureAwait(false);
-            }
+                ["username"] = delta.Username.ToLowerInvariant(),
+                ["display_name"] = delta.DisplayName,
+                ["message_delta"] = delta.MessageCountDelta,
+                ["chars_delta"] = delta.CharacterCountDelta,
+                ["is_subscriber"] = delta.IsSubscriber,
+                ["is_moderator"] = delta.IsModerator,
+                ["is_first_chatter"] = delta.IsFirstChatter,
+                // Точное время последнего сообщения зрителя; SQL откатится на p_seen_at, если поля нет.
+                ["seen_at"] = delta.LastSeenUtc.ToString("o")
+            }).ToList();
+
+            await CallRpcAsync("record_viewer_activity_batch", new Dictionary<string, object?>
+            {
+                ["p_channel"] = summary.Channel,
+                ["p_stream_date"] = streamDate,
+                ["p_seen_at"] = DateTimeOffset.UtcNow.ToString("o"),
+                ["p_deltas"] = payloadDeltas
+            }, cancellationToken).ConfigureAwait(false);
 
             await CallRpcAsync("upsert_stream_session", new Dictionary<string, object?>
             {
@@ -84,7 +98,12 @@ public sealed class SupabaseSyncService : IDisposable
                 ["p_total_messages"] = summary.TotalMessages,
                 ["p_unique_chatters"] = summary.UniqueChatters,
                 ["p_peak_unique_chatters"] = summary.PeakUniqueChatters,
-                ["p_top_words"] = summary.TopWords
+                ["p_top_words"] = summary.TopWords,
+                ["p_first_chatter_username"] = summary.FirstChatterUsername,
+                ["p_caps_messages"] = summary.CapsMessages,
+                ["p_questions_count"] = summary.QuestionsCount,
+                ["p_hourly_activity"] = summary.HourlyActivity,
+                ["p_meme_counts"] = summary.MemeCounts
             }, cancellationToken).ConfigureAwait(false);
 
             statsHandler.MarkDeltasSynced(deltas);
@@ -131,6 +150,11 @@ public sealed class SupabaseSyncService : IDisposable
                     summary.UniqueChatters,
                     summary.PeakUniqueChatters,
                     summary.TopWords,
+                    summary.FirstChatterUsername,
+                    summary.CapsMessages,
+                    summary.QuestionsCount,
+                    summary.HourlyActivity,
+                    summary.MemeCounts,
                     summary.Viewers
                 },
                 flushedDeltas = deltas

@@ -58,6 +58,16 @@ public sealed class BotConfig
         && !BotUsername.Contains("your_", StringComparison.OrdinalIgnoreCase)
         && !BotOAuthToken.Contains("your_", StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>Мемы по умолчанию, если TRACKED_MEMES не задана в .env (строка для парсинга).</summary>
+    public const string DefaultTrackedMemes = "вуф,мяу,осуждаю,gg,lul,кек,привет";
+
+    /// <summary>
+    /// Фирменные слова/мемы для подсчёта в meme_counts сессии (TRACKED_MEMES):
+    /// lower-case, без пустых и дублей, в порядке задания. Совпадение в чате —
+    /// по токенам без учёта регистра и краевой пунктуации ("ВУФ!" засчитается).
+    /// </summary>
+    public IReadOnlyList<string> TrackedMemes { get; }
+
     /// <summary>
     /// Заполнены ли настройки Supabase реальными (а не шаблонными) значениями.
     /// Если false — приложение работает в DryRun-режиме: ничего никуда не отправляет,
@@ -77,7 +87,8 @@ public sealed class BotConfig
         int flushIntervalSeconds,
         bool autoExitWhenOffline,
         string botUsername,
-        string botOAuthToken)
+        string botOAuthToken,
+        IReadOnlyList<string> trackedMemes)
     {
         TwitchChannel = twitchChannel;
         SupabaseUrl = supabaseUrl;
@@ -86,6 +97,7 @@ public sealed class BotConfig
         AutoExitWhenOffline = autoExitWhenOffline;
         BotUsername = botUsername;
         BotOAuthToken = botOAuthToken;
+        TrackedMemes = trackedMemes;
     }
 
     /// <summary>Загрузить конфигурацию из окружения и .env файла.</summary>
@@ -108,7 +120,7 @@ public sealed class BotConfig
                      "TWITCH_CHANNEL", "SUPABASE_URL", "SUPABASE_KEY",
                      "SUPABASE_SERVICE_ROLE_KEY", "SUPABASE_ANON_KEY",
                      "FLUSH_INTERVAL_SECONDS", "AUTO_EXIT_WHEN_OFFLINE",
-                     "BOT_USERNAME", "BOT_OAUTH_TOKEN"
+                     "BOT_USERNAME", "BOT_OAUTH_TOKEN", "TRACKED_MEMES"
                  })
         {
             var envValue = Environment.GetEnvironmentVariable(key);
@@ -160,6 +172,14 @@ public sealed class BotConfig
             botToken = "oauth:" + botToken;
         }
 
+        // TRACKED_MEMES: "вуф,мяу,gg" — нормализуем в lower-case, убираем пустоты и дубли.
+        var trackedMemes = Get("TRACKED_MEMES", DefaultTrackedMemes)
+            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(m => m.ToLowerInvariant())
+            .Where(m => m.Length > 0)
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+
         return new BotConfig(
             twitchChannel: channel,
             supabaseUrl: Get("SUPABASE_URL", "").TrimEnd('/'),
@@ -167,7 +187,8 @@ public sealed class BotConfig
             flushIntervalSeconds: flushSeconds,
             autoExitWhenOffline: autoExit,
             botUsername: botUsername,
-            botOAuthToken: botToken);
+            botOAuthToken: botToken,
+            trackedMemes: trackedMemes);
     }
 
     /// <summary>
