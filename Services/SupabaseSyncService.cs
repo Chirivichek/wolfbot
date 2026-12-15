@@ -1,8 +1,8 @@
-using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using TwitchChatTracker.Configuration;
+using TwitchChatTracker.Handlers;
 using TwitchChatTracker.Models;
 
 namespace TwitchChatTracker.Services;
@@ -36,14 +36,14 @@ public sealed class SupabaseSyncService : IDisposable
     }
 
     /// <summary>
-    /// Один цикл синхронизации: забрать дельты из слушателя, отправить их (или в DryRun —
+    /// Один цикл синхронизации: забрать дельты из StatsMessageHandler, отправить их (или в DryRun —
     /// записать бэкап) и, только при успехе, помечают дельты отправленными.
     /// Возвращает true, если всё отправлено / записано успешно.
     /// </summary>
-    public async Task<bool> FlushAsync(TwitchIrcListener listener, CancellationToken cancellationToken)
+    public async Task<bool> FlushAsync(StatsMessageHandler statsHandler, CancellationToken cancellationToken)
     {
-        var deltas = listener.GetPendingDeltas();
-        var summary = listener.CreateSnapshot();
+        var deltas = statsHandler.GetPendingDeltas();
+        var summary = statsHandler.CreateSnapshot();
 
         if (deltas.Count == 0)
         {
@@ -53,7 +53,7 @@ public sealed class SupabaseSyncService : IDisposable
 
         if (!_config.IsSupabaseConfigured)
         {
-            return FlushToLocalBackup(listener, summary, deltas);
+            return FlushToLocalBackup(statsHandler, summary, deltas);
         }
 
         try
@@ -87,7 +87,7 @@ public sealed class SupabaseSyncService : IDisposable
                 ["p_top_words"] = summary.TopWords
             }, cancellationToken).ConfigureAwait(false);
 
-            listener.MarkDeltasSynced(deltas);
+            statsHandler.MarkDeltasSynced(deltas);
             Console.WriteLine(
                 $"[Sync] Отправлено в Supabase: {deltas.Count} зрителей, всего сообщений за сессию: {summary.TotalMessages}.");
             return true;
@@ -112,7 +112,7 @@ public sealed class SupabaseSyncService : IDisposable
     /// и вручную загрузить в Supabase SQL Editor / через psql при необходимости).
     /// </summary>
     private bool FlushToLocalBackup(
-        TwitchIrcListener listener,
+        StatsMessageHandler statsHandler,
         StreamSessionSummary summary,
         IReadOnlyList<ViewerDeltaEntry> deltas)
     {
@@ -142,7 +142,7 @@ public sealed class SupabaseSyncService : IDisposable
                 json,
                 Encoding.UTF8);
 
-            listener.MarkDeltasSynced(deltas);
+            statsHandler.MarkDeltasSynced(deltas);
             Console.WriteLine(
                 $"[DryRun] Сводка готова к отправке: сообщений={summary.TotalMessages}, " +
                 $"уникальных={summary.UniqueChatters}, зрителей в дельте={deltas.Count} -> session_backup.json");

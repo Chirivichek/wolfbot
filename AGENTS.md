@@ -21,12 +21,20 @@
 
 ## Принцип работы
 
-- Бот подключается к публичному Twitch IRC `irc.chat.twitch.tv:6667`
-  в анонимном read-only режиме: `PASS SCHMOOPIIE`, `NICK justinfan{5 случайных цифр}`,
-  `JOIN #{channel}`. Без OAuth-токенов стримера, писать в чат нельзя и не нужно.
+- Бот подключается к публичному Twitch IRC `irc.chat.twitch.tv:6667`.
+  По умолчанию — анонимный read-only режим: `PASS SCHMOOPIIE`, `NICK justinfan{5 случайных цифр}`,
+  `JOIN #{channel}`. Если в `.env` заданы `BOT_USERNAME` и `BOT_OAUTH_TOKEN` —
+  авторизованный вход под аккаунтом бота и право писать в чат через `IChatSender`
+  (токен стримера не нужен в обоих режимах).
+- Входящие PRIVMSG парсятся в `TwitchChatMessage` (с IRCv3-тегами после
+  `CAP REQ :twitch.tv/tags`) и раздаётся цепочке `IChatMessageHandler`;
+  новые обработчики (!команды, LLM) регистрируются только в `Program.cs`,
+  ядро (`TwitchIrcListener`) не переписывается. Долгие LLM-вызовы внутри
+  `HandleAsync` запрещены — только очереди/Task.Run, иначе встанет чтение IRC и PONG.
 - Обязательно отвечать `PONG` на `PING :tmi.twitch.tv`, иначе Twitch разорвёт
   соединение через ~5 минут.
-- Статистика считается в оперативной памяти (`ConcurrentDictionary` в `TwitchIrcListener`)
+- Статистика считается в оперативной памяти (`ConcurrentDictionary` в `StatsMessageHandler`;
+  там же кольцевой буфер последних 30 сообщений для будущего LLM-контекста)
   и раз в `FLUSH_INTERVAL_SECONDS` (по умолчанию 120 с) сбрасывается в Supabase (PostgREST RPC).
 - Отправляются только дельты с прошлого успешного flush; при ошибке сети дельты
   не помечаются отправленными и уйдут следующим flush-ем.
@@ -37,7 +45,7 @@
 ## Безопасность (строго)
 
 - URL и ключ Supabase (`SUPABASE_URL`, `SUPABASE_KEY` / `SUPABASE_SERVICE_ROLE_KEY` /
-  `SUPABASE_ANON_KEY`) читаются **только** из переменных окружения или локального
+  `SUPABASE_ANON_KEY`), а также `BOT_OAUTH_TOKEN` аккаунта бота читаются **только** из переменных окружения или локального
   `.env` файла. Никаких секретов в коде, тестах, логах и коммитах.
 - `.env`, `session_backup.json`, `appsettings.Development.json` — в `.gitignore`,
   никогда не коммитить. В репозитории только `.env.example` с шаблонными значениями.
@@ -48,8 +56,13 @@
 
 - `Program.cs` — точка входа, Ctrl+C, `PeriodicTimer`.
 - `Configuration/BotConfig.cs` — конфиг из env + собственный парсер `.env`.
+- `Models/TwitchChatMessage.cs` — входящее сообщение чата (+ роли из IRCv3-тегов, !команды).
 - `Models/ChatStatsModels.cs` — `ViewerSessionStats`, `ViewerDeltaEntry`, `StreamSessionSummary`.
-- `Services/TwitchIrcListener.cs` — TCP/IRC-клиент, парсинг PRIVMSG, статистика, reconnect.
+- `Handlers/IChatMessageHandler.cs` + `Handlers/StatsMessageHandler.cs` — цепочка обработчиков;
+  статистика и кольцевой буфер последних 30 сообщений живут в `StatsMessageHandler`.
+- `Services/TwitchIrcListener.cs` — TCP/IRC-транспорт: CAP REQ тегов, парсинг PRIVMSG,
+  раздача обработчикам, reconnect; реализует `IChatSender`.
+- `Services/IChatSender.cs` — отправка PRIVMSG; без бота — лог `[ReadOnly] ...`.
 - `Services/SupabaseSyncService.cs` — PostgREST RPC через HttpClient; DryRun → `session_backup.json`.
 - `supabase_schema.sql` — схема БД (выполняется вручную в Supabase SQL Editor).
   При изменении RPC-параметров в C# — обязательно синхронно обновлять SQL и этот файл.
@@ -64,4 +77,6 @@ dotnet build -c Release   # обязана проходить без ошибо�
 
 - Не добавлять тяжёлый IRC-клиент / Supabase SDK / ORM — только BCL.
 - Не хранить статистику на диске как основной путь (диск — только DryRun-бэкап).
-- Не делать из бота «писателя» в чат и не просить OAuth стримера без явной задачи.
+- Не писать в чат в обход `IChatSender`/`TwitchIrcListener` и не просить
+  OAuth-токен стримера: для записи существует только опциональный аккаунт бота
+  (`BOT_USERNAME`/`BOT_OAUTH_TOKEN`), без него — строгий read-only.

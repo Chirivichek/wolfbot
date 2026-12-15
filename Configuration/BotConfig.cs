@@ -10,7 +10,7 @@ namespace TwitchChatTracker.Configuration;
 /// 2) локальный файл .env рядом с запуском (парсится собственным мини-парсером,
 ///    без сторонних зависимостей — важно для лёгкого запуска в Termux).
 ///
-/// Секреты (SUPABASE_URL / SUPABASE_KEY) никогда не хардкодятся в коде
+/// Секреты (SUPABASE_URL / SUPABASE_KEY, BOT_OAUTH_TOKEN) никогда не хардкодятся в коде
 /// и не должны коммититься в Git: файл .env внесён в .gitignore.
 /// </summary>
 public sealed class BotConfig
@@ -36,6 +36,29 @@ public sealed class BotConfig
     public bool AutoExitWhenOffline { get; }
 
     /// <summary>
+    /// Логин аккаунта бота для авторизованного входа в IRC (BOT_USERNAME).
+    /// Пусто, пока бот работает в анонимном read-only режиме justinfan...
+    /// </summary>
+    public string BotUsername { get; }
+
+    /// <summary>
+    /// OAuth-токен бота с префиксом "oauth:" (BOT_OAUTH_TOKEN) — секрет, только из env/.env.
+    /// Пусто в анонимном режиме. Префикс добавляется автоматически, если его нет.
+    /// </summary>
+    public string BotOAuthToken { get; }
+
+    /// <summary>
+    /// Режим записи в чат включён: заданы и логин бота, и его OAuth-токен
+    /// (не шаблонные). Если false — анонимный justinfan..., а отправка
+    /// сообщений в чат превращается в лог "[ReadOnly] Пропущена отправка в чат: ...".
+    /// </summary>
+    public bool IsBotWriteEnabled =>
+        !string.IsNullOrWhiteSpace(BotUsername)
+        && !string.IsNullOrWhiteSpace(BotOAuthToken)
+        && !BotUsername.Contains("your_", StringComparison.OrdinalIgnoreCase)
+        && !BotOAuthToken.Contains("your_", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
     /// Заполнены ли настройки Supabase реальными (а не шаблонными) значениями.
     /// Если false — приложение работает в DryRun-режиме: ничего никуда не отправляет,
     /// а пишет сводку в session_backup.json.
@@ -52,13 +75,17 @@ public sealed class BotConfig
         string supabaseUrl,
         string supabaseKey,
         int flushIntervalSeconds,
-        bool autoExitWhenOffline)
+        bool autoExitWhenOffline,
+        string botUsername,
+        string botOAuthToken)
     {
         TwitchChannel = twitchChannel;
         SupabaseUrl = supabaseUrl;
         SupabaseKey = supabaseKey;
         FlushIntervalSeconds = flushIntervalSeconds;
         AutoExitWhenOffline = autoExitWhenOffline;
+        BotUsername = botUsername;
+        BotOAuthToken = botOAuthToken;
     }
 
     /// <summary>Загрузить конфигурацию из окружения и .env файла.</summary>
@@ -80,7 +107,8 @@ public sealed class BotConfig
                  {
                      "TWITCH_CHANNEL", "SUPABASE_URL", "SUPABASE_KEY",
                      "SUPABASE_SERVICE_ROLE_KEY", "SUPABASE_ANON_KEY",
-                     "FLUSH_INTERVAL_SECONDS", "AUTO_EXIT_WHEN_OFFLINE"
+                     "FLUSH_INTERVAL_SECONDS", "AUTO_EXIT_WHEN_OFFLINE",
+                     "BOT_USERNAME", "BOT_OAUTH_TOKEN"
                  })
         {
             var envValue = Environment.GetEnvironmentVariable(key);
@@ -122,12 +150,24 @@ public sealed class BotConfig
             || autoExitRaw.Equals("yes", StringComparison.OrdinalIgnoreCase)
             || bool.TryParse(autoExitRaw, out var boolValue) && boolValue;
 
+        // Аккаунт бота (необязателен): пустые значения = анонимный read-only режим.
+        // Токен в .env обычно пишут с префиксом oauth: — нормализуем, чтобы слушатель
+        // мог подставить его в PASS как есть.
+        var botUsername = Get("BOT_USERNAME", "").TrimStart('#').ToLowerInvariant();
+        var botToken = Get("BOT_OAUTH_TOKEN", "").Trim();
+        if (botToken.Length > 0 && !botToken.StartsWith("oauth:", StringComparison.OrdinalIgnoreCase))
+        {
+            botToken = "oauth:" + botToken;
+        }
+
         return new BotConfig(
             twitchChannel: channel,
             supabaseUrl: Get("SUPABASE_URL", "").TrimEnd('/'),
             supabaseKey: supabaseKey.Trim(),
             flushIntervalSeconds: flushSeconds,
-            autoExitWhenOffline: autoExit);
+            autoExitWhenOffline: autoExit,
+            botUsername: botUsername,
+            botOAuthToken: botToken);
     }
 
     /// <summary>

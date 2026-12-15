@@ -1,8 +1,10 @@
 ﻿using TwitchChatTracker.Configuration;
+using TwitchChatTracker.Handlers;
 using TwitchChatTracker.Services;
 
-// Точка входа: загрузить конфиг, запустить IRC-слушатель и фоновый таймер
-// синхронизации с Supabase. Ctrl+C => финальная отправка и плавное завершение.
+// Точка входа (composition root): собирает все части приложения,
+// регистрирует обработчики сообщений и запускает IRC-слушатель,
+// фоновый таймер синхронизации с Supabase и финальный flush по Ctrl+C.
 
 var config = BotConfig.Load();
 
@@ -10,6 +12,9 @@ Console.WriteLine("=== Twitch Chat Tracker ===");
 Console.WriteLine($"Канал: #{config.TwitchChannel}");
 Console.WriteLine($"Интервал flush: {config.FlushIntervalSeconds} с");
 Console.WriteLine($"AUTO_EXIT_WHEN_OFFLINE: {config.AutoExitWhenOffline}");
+Console.WriteLine(config.IsBotWriteEnabled
+    ? $"Бот: авторизованный вход как {config.BotUsername} (отправка в чат включена)"
+    : "Бот: анонимный read-only режим justinfan... (BOT_USERNAME/BOT_OAUTH_TOKEN не заданы, отправка в чат — только лог [ReadOnly])");
 Console.WriteLine(config.IsSupabaseConfigured
     ? $"Supabase: {config.SupabaseUrl} (режим отправки включён)"
     : "Supabase не настроен (SUPABASE_URL/SUPABASE_KEY пусты или шаблонные) — DryRun, пишем в session_backup.json");
@@ -26,7 +31,19 @@ Console.CancelKeyPress += (_, e) =>
     cts.Cancel();
 };
 
-var listener = new TwitchIrcListener(config);
+// Сессия одна на запуск приложения: её id и момент старта общие у слушателя
+// (косвенно, через канал) и у обработчика статистики/синка в Supabase.
+var sessionId = Guid.NewGuid();
+var startedAtUtc = DateTimeOffset.UtcNow;
+
+// ===== Расширение обработчиков =====
+// Сюда, в массив IChatMessageHandler, добавляются новые обработчики —
+// !команды, будущий LLM-ответчик и т.д. — без изменения TwitchIrcListener:
+//   new IChatMessageHandler[] { statsHandler, new CommandHandler(...), new LlmHandler(...) }
+var statsHandler = new StatsMessageHandler(config.TwitchChannel, sessionId, startedAtUtc);
+var listener = new TwitchIrcListener(
+    config,
+    new IChatMessageHandler[] { statsHandler });
 using var syncService = new SupabaseSyncService(config);
 
 var listenerTask = Task.Run(() => listener.RunAsync(cts.Token));
@@ -36,7 +53,7 @@ try
     using var timer = new PeriodicTimer(TimeSpan.FromSeconds(config.FlushIntervalSeconds));
     while (await timer.WaitForNextTickAsync(cts.Token).ConfigureAwait(false))
     {
-        await syncService.FlushAsync(listener, cts.Token).ConfigureAwait(false);
+        await syncService.FlushAsync(statsHandler, cts.Token).ConfigureAwait(false);
     }
 }
 catch (OperationCanceledException)
@@ -49,7 +66,7 @@ Console.WriteLine("[Shutdown] Финальная отправка статист
 try
 {
     using var finalCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-    await syncService.FlushAsync(listener, finalCts.Token).ConfigureAwait(false);
+    await syncService.FlushAsync(statsHandler, finalCts.Token).ConfigureAwait(false);
 }
 catch (Exception ex)
 {
@@ -71,7 +88,7 @@ catch (OperationCanceledException)
     // Ожидаемо при отмене.
 }
 
-var finalSummary = listener.CreateSnapshot();
+var finalSummary = statsHandler.CreateSnapshot();
 Console.WriteLine(
     $"[Shutdown] Готово. Сессия #{finalSummary.SessionId}: сообщений={finalSummary.TotalMessages}, " +
     $"уникальных чаттеров={finalSummary.UniqueChatters}, пик/мин={finalSummary.PeakUniqueChatters}. Пока!");

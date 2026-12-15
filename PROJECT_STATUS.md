@@ -11,10 +11,14 @@ Twitch IRC (`irc.chat.twitch.tv:6667`), считает активность ча
 
 ```
 Twitch IRC (irc.chat.twitch.tv:6667)
-   │  PRIVMSG строки, PING -> PONG
+   │  PRIVMSG (+ IRCv3-теги), PING -> PONG
    ▼
-Services/TwitchIrcListener.cs ──► ConcurrentDictionary<string, ViewerSessionStats>
-   │                                + счётчики слов/смайлов, минутные бакеты пика
+Services/TwitchIrcListener.cs  (транспорт: подключение, парсинг, раздача сообщений;
+   │                             сам реализует IChatSender для ответов в чат)
+   │  TwitchChatMessage ──► Handlers/* последовательно, с изоляцией ошибок
+   ▼
+Handlers/StatsMessageHandler.cs ──► ConcurrentDictionary<string, ViewerSessionStats>
+   │  + счётчики слов/смайлов, минутные бакеты пика, кольцевой буфер последних 30 сообщений
    │  GetPendingDeltas() / CreateSnapshot()
    ▼
 Services/SupabaseSyncService.cs ──► PostgREST RPC (HttpClient, apikey + Bearer)
@@ -23,18 +27,39 @@ Services/SupabaseSyncService.cs ──► PostgREST RPC (HttpClient, apikey + Be
 Supabase (PostgreSQL)                или, в DryRun-режиме, session_backup.json
 ```
 
-- `Program.cs` — точка входа: загрузка конфига, запуск слушателя, `PeriodicTimer`-
-  цикл синхронизации, обработка Ctrl+C с финальным flush.
+- `Program.cs` — точка входа (composition root): загрузка конфига, регистрация
+  обработчиков, запуск слушателя, `PeriodicTimer`-цикл синхронизации,
+  обработка Ctrl+C с финальным flush. Новые обработчики (!команды, LLM)
+  добавляются только сюда, в массив `IChatMessageHandler[]`.
 - `Configuration/BotConfig.cs` — настройки из переменных окружения и локального
   `.env` (собственный мини-парсер, без зависимостей; env перекрывает `.env`).
+- `Models/TwitchChatMessage.cs` — одно входящее сообщение чата: канал, логин,
+  отображаемое имя, текст, время (UTC), роли broadcaster/moderator/subscriber
+  и удобные производные для команд (`IsCommand`, `CommandName`, `CommandArguments`).
 - `Models/ChatStatsModels.cs` — модели сессии зрителя и сводки сессии стрима,
   включая механизм дельт (`LastSyncedCount`).
-- `Services/TwitchIrcListener.cs` — TCP/IRC-клиент на чистом BCL: `PASS SCHMOOPIIE`,
-  `NICK justinfanXXXXX`, `JOIN`, авто-`PONG`, парсинг `PRIVMSG`, живой лог в консоль,
-  мини-сводка раз в минуту, reconnect с экспоненциальной паузой 1с→60с.
+- `Handlers/IChatMessageHandler.cs` — контракт расширения: `HandleAsync(message, sender, ct)`.
+  Вызываются последовательно в потоке чтения; исключение одного обработчика
+  логируется и не мешает остальным. Долгие операции (LLM) внутри `HandleAsync`
+  делать нельзя — обработчик сам ставит их в очередь/Task.Run.
+- `Handlers/StatsMessageHandler.cs` — первый обработчик: вся статистика сессии
+  (сообщения по зрителям, уникальные, пик/мин, топ слов) + живой лог и мини-сводка
+  + потокобезопасный кольцевой буфер последних 30 сообщений (`RecentMessages`) —
+  готовый контекст для будущего LLM-обработчика.
+- `Services/TwitchIrcListener.cs` — TCP/IRC-клиент на чистом BCL: авторизация
+  (`PASS SCHMOOPIIE`/`NICK justinfanXXXXX` анонимно или `BOT_USERNAME`+`BOT_OAUTH_TOKEN`,
+  если заданы), `CAP REQ :twitch.tv/tags` для IRCv3-тегов, `JOIN`, авто-`PONG`,
+  парсинг `PRIVMSG` с тегами (display-name, badges, mod, subscriber, tmi-sent-ts;
+  без тегов — fallback: broadcaster по равенству логина каналу), раздача сообщения
+  обработчикам, reconnect с экспоненциальной паузой 1с→60с.
+- `Services/IChatSender.cs` (+ реализация в `TwitchIrcListener`) — отправка
+  `PRIVMSG #{channel} :{text}` (сериализация записей семафором, вырезание CR/LF,
+  лимит 500 символов). В анонимном режиме вместо отправки — лог
+  `[ReadOnly] Пропущена отправка в чат: ...`, обработчики режима не знают.
 - `Services/SupabaseSyncService.cs` — раз в `FLUSH_INTERVAL_SECONDS` отправляет дельты
-  и сводку сессии; при отсутствии настроек Supabase пишет DryRun-бэкап
-  `session_backup.json`; сетевые ошибки не роняют процесс (дельты уйдут позже).
+  и сводку сессии из `StatsMessageHandler`; при отсутствии настроек Supabase пишет
+  DryRun-бэкап `session_backup.json`; сетевые ошибки не роняют процесс
+  (дельты уйдут следующим flush-ем).
 
 Только стандартная библиотека .NET: сторонних пакетов нет, поэтому проект
 собирается и запускается в Termux и в self-contained режиме.
@@ -43,11 +68,15 @@ Supabase (PostgreSQL)                или, в DryRun-режиме, session_bac
 
 | Класс | Ответственность |
 |---|---|
-| `BotConfig` | Канал, URL/ключ Supabase, интервал flush, `AUTO_EXIT_WHEN_OFFLINE`; чтение env + `.env` |
+| `BotConfig` | Канал, URL/ключ Supabase, интервал flush, `AUTO_EXIT_WHEN_OFFLINE`, опциональный аккаунт бота (`BOT_USERNAME`/`BOT_OAUTH_TOKEN`); чтение env + `.env` |
+| `TwitchChatMessage` | Входящее PRIVMSG: канал, логин, display-name, текст, время UTC, роли (broadcaster/moderator/subscriber), производные для !команд |
+| `IChatMessageHandler` | Контракт обработчика: `HandleAsync(message, sender, ct)`; сюда подключаются статистика, !команды, LLM |
+| `StatsMessageHandler` | Статистика сессии (зрители, слова, пик/мин), кольцевой буфер последних 30 сообщений, живой лог; источник дельт/снимка для синка |
+| `IChatSender` | Отправка PRIVMSG в канал; реализация в `TwitchIrcListener` (реальная или ReadOnly-лог) |
 | `ViewerSessionStats` | Ник, `MessageCount`, `FirstSeenUtc`/`LastSeenUtc`, счётчик отправленного; потокобезопасно (Interlocked) |
 | `ViewerDeltaEntry` | Прирост сообщений зрителя с прошлого flush (то, что уходит в RPC) |
 | `StreamSessionSummary` | ID и дата сессии, канал, всего сообщений, уникальных чаттеров, пик/мин, топ слов (JSONB) |
-| `TwitchIrcListener` | Подключение/переподключение к IRC, парсинг PRIVMSG, словарь статистики, частота слов, живой лог |
+| `TwitchIrcListener` | Транспорт: подключение/переподключение к IRC, CAP REQ тегов, парсинг PRIVMSG+тегов, раздача обработчикам, отправка PRIVMSG |
 | `SupabaseSyncService` | PostgREST-вызовы RPC, DryRun-бэкап, пометка дельт только после успешной отправки |
 
 ## Схема Supabase (`supabase_schema.sql`)
@@ -76,6 +105,9 @@ Supabase (PostgreSQL)                или, в DryRun-режиме, session_bac
 - `SUPABASE_URL`, `SUPABASE_KEY` (или `SUPABASE_SERVICE_ROLE_KEY` / `SUPABASE_ANON_KEY`)
 - `FLUSH_INTERVAL_SECONDS=120`
 - `AUTO_EXIT_WHEN_OFFLINE=false`
+- `BOT_USERNAME`, `BOT_OAUTH_TOKEN` — необязательно: если оба заданы, бот заходит
+  под этим аккаунтом и может писать в чат; если пустые — анонимный read-only
+  `justinfan...`, а отправка превращается в лог `[ReadOnly] Пропущена отправка в чат: ...`
 
 Если URL/ключ не заполнены или шаблонные — DryRun: консольный лог
 `[DryRun] Сводка готова к отправке: ...` + `session_backup.json`.
@@ -90,6 +122,15 @@ Supabase (PostgreSQL)                или, в DryRun-режиме, session_bac
 - [x] Синхронизация в Supabase через PostgREST RPC + DryRun-бэкап
 - [x] SQL-схема: таблицы зрителей/сессий, RPC прибавки и стрика, RLS и гранты
 - [x] Ctrl+C с финальной отправкой, `dotnet build` без ошибок и предупреждений
+- [x] Модель `TwitchChatMessage` + парсинг IRCv3-тегов (`CAP REQ :twitch.tv/tags`:
+      display-name, badges, mod, subscriber, tmi-sent-ts; fallback без тегов)
+- [x] Цепочка обработчиков `IChatMessageHandler`: статистика вынесена в
+      `StatsMessageHandler` с кольцевым буфером последних 30 сообщений
+      (контекст для будущего LLM); ошибки обработчиков изолируются
+- [x] `IChatSender`: реальный PRIVMSG при заданных `BOT_USERNAME`/`BOT_OAUTH_TOKEN`,
+      иначе `[ReadOnly] Пропущена отправка в чат: ...` (проверено тестом)
+- [ ] Обработчик !команд (следующий шаг расширения, регистрируется в `Program.cs`)
+- [ ] LLM-обработчик ответов (следующий шаг; контекст — `StatsMessageHandler.RecentMessages`)
 - [ ] Выполнить `supabase_schema.sql` в своём Supabase-проекте
 - [ ] Заполнить `.env` реальными `SUPABASE_URL` / `SUPABASE_KEY`
 - [ ] Первый живой прогон на реальном стриме и сверка строк в таблицах
@@ -102,3 +143,8 @@ Supabase (PostgreSQL)                или, в DryRun-режиме, session_bac
 - Пик уникальных чаттеров — по календарным минутным бакетам, не скользящее окно.
 - Отправка дельт — по одному RPC-запросу на зрителя за flush (TODO про batch-RPC
   в `supabase_schema.sql` и `SupabaseSyncService`); для обычного чата этого достаточно.
+- Обработчики вызываются последовательно в потоке чтения IRC: будущий LLM-обработчик
+  обязан сам уходить в фон (очередь/Task.Run), иначе заблокирует чтение и ответы PONG.
+- Роли из тегов зависят от того, что прислал Twitch: анонимный justinfan получает
+  теги после `CAP REQ` в обычном режиме; при пустых тегах broadcaster определяется
+  по равенству логина каналу, moderator/subscriber остаются false.

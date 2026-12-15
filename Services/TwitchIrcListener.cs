@@ -1,7 +1,8 @@
-using System.Collections.Concurrent;
+using System.Globalization;
 using System.Net.Sockets;
 using System.Text;
 using TwitchChatTracker.Configuration;
+using TwitchChatTracker.Handlers;
 using TwitchChatTracker.Models;
 
 namespace TwitchChatTracker.Services;
@@ -11,99 +12,106 @@ namespace TwitchChatTracker.Services;
 /// Никаких сторонних библиотек: только System.Net.Sockets из BCL, поэтому
 /// приложение стабильно работает в Termux на телефоне и в self-contained сборке.
 ///
-/// Анонимный read-only режим: PASS SCHMOOPIIE + NICK justinfanXXXXX.
-/// OAuth-токен стримера не нужен, писать в чат мы не можем (и не нужно).
+/// Роль в архитектуре сужена до транспорта: подключается, авторизуется,
+/// отвечает на PING, парсит PRIVMSG (включая IRCv3-теги, запрошенные через
+/// CAP REQ :twitch.tv/tags) и раздаёт <see cref="TwitchChatMessage"/> всем
+/// зарегистрированным <see cref="IChatMessageHandler"/>. Статистика, !команды
+/// и будущие LLM-обработчики живут снаружи и ядро переписывать не требуют.
+///
+/// Два режима входа:
+///  - если заданы BOT_USERNAME и BOT_OAUTH_TOKEN: вход под аккаунтом бота,
+///    <see cref="SendMessageAsync"/> реально пишет PRIVMSG в чат;
+///  - иначе анонимный read-only: PASS SCHMOOPIIE + NICK justinfanXXXXX,
+///    а SendMessageAsync только логирует "[ReadOnly] Пропущена отправка в чат: ...".
 /// </summary>
-public sealed class TwitchIrcListener
+public sealed class TwitchIrcListener : IChatSender
 {
     public const string IrcHost = "irc.chat.twitch.tv";
     public const int IrcPort = 6667;
 
-    private static readonly TimeSpan SummaryInterval = TimeSpan.FromSeconds(60);
+    /// <summary>Лимит длины сообщения Twitch IRC (текст после "PRIVMSG #chan :").</summary>
+    private const int MaxChatMessageLength = 500;
 
     private readonly BotConfig _config;
+    private readonly IReadOnlyList<IChatMessageHandler> _handlers;
 
-    // Потокобезопасные словари статистики.
-    private readonly ConcurrentDictionary<string, ViewerSessionStats> _viewers =
-        new(StringComparer.OrdinalIgnoreCase);
+    // StreamWriter не потокобезопасен: все записи в сокет (PONG, JOIN, PRIVMSG
+    // от обработчиков) сериализуются через этот семафор.
+    private readonly SemaphoreSlim _writerLock = new(1, 1);
 
-    // Частота токенов (слов/смайлов/мемов): нормализованный токен -> счётчик.
-    private readonly ConcurrentDictionary<string, long> _wordCounts =
-        new(StringComparer.Ordinal);
+    // Writer текущего соединения; null между переподключениями.
+    // Ссылка ставится/снимается только циклом соединения, читается из SendMessageAsync.
+    private volatile StreamWriter? _activeWriter;
 
-    // Минутные бакеты уникальных зрителей: "yyyyMMddHHmm" -> множество ников.
-    // Нужны для оценки пика уникальных чаттеров в минуту.
-    private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, byte>> _minuteBuckets =
-        new(StringComparer.Ordinal);
-
-    private long _totalMessages;
-    private int _peakUniqueChatters;
-    private DateTimeOffset _lastSummaryPrintedUtc = DateTimeOffset.MinValue;
-
-    public TwitchIrcListener(BotConfig config)
+    public TwitchIrcListener(BotConfig config, IEnumerable<IChatMessageHandler>? handlers = null)
     {
         _config = config;
+        _handlers = handlers?.ToArray() ?? Array.Empty<IChatMessageHandler>();
     }
 
-    /// <summary>ID сессии (стабилен на протяжении всего запуска, даже при переподключениях).</summary>
-    public Guid SessionId { get; } = Guid.NewGuid();
-
-    /// <summary>Момент запуска сессии (UTC).</summary>
-    public DateTimeOffset StartedAtUtc { get; } = DateTimeOffset.UtcNow;
+    /// <summary>Зарегистрированные обработчики в порядке вызова (порядок регистрации).</summary>
+    public IReadOnlyList<IChatMessageHandler> Handlers => _handlers;
 
     /// <summary>Есть ли сейчас живое соединение с IRC.</summary>
     public volatile bool IsConnected;
 
-    /// <summary>Потокобезопасный словарь статистики зрителей за сессию.</summary>
-    public ConcurrentDictionary<string, ViewerSessionStats> Viewers => _viewers;
-
-    public long TotalMessages => Interlocked.Read(ref _totalMessages);
-
-    /// <summary>Снимок сводки по сессии (топ слов обрезан до <paramref name="topWordsCount"/>).</summary>
-    public StreamSessionSummary CreateSnapshot(int topWordsCount = 20)
+    /// <summary>
+    /// Отправить сообщение в чат канала: "PRIVMSG #{channel} :{text}".
+    /// В анонимном режиме (нет BOT_USERNAME/BOT_OAUTH_TOKEN) ничего не отправляет,
+    /// а пишет "[ReadOnly] Пропущена отправка в чат: {text}" — обработчики могут
+    /// спокойно вызывать этот метод, не зная режима.
+    /// </summary>
+    public async Task SendMessageAsync(string channel, string text, CancellationToken ct)
     {
-        var topWords = _wordCounts
-            .OrderByDescending(kv => kv.Value)
-            .ThenBy(kv => kv.Key, StringComparer.Ordinal)
-            .Take(topWordsCount)
-            .ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.Ordinal);
-
-        var viewers = _viewers.Values
-            .Select(v => new ViewerTotalEntry(v.Username, v.MessageCount, v.FirstSeenUtc, v.LastSeenUtc))
-            .OrderByDescending(v => v.MessageCount)
-            .ToList();
-
-        return new StreamSessionSummary
+        if (string.IsNullOrWhiteSpace(text))
         {
-            SessionId = SessionId,
-            Channel = _config.TwitchChannel,
-            StartedAtUtc = StartedAtUtc,
-            TotalMessages = TotalMessages,
-            UniqueChatters = _viewers.Count,
-            PeakUniqueChatters = Volatile.Read(ref _peakUniqueChatters),
-            TopWords = topWords,
-            Viewers = viewers
-        };
-    }
+            Console.WriteLine("[Send] Пустое сообщение — отправка пропущена.");
+            return;
+        }
 
-    /// <summary>Дельты сообщений, ещё не отправленные в Supabase.</summary>
-    public IReadOnlyList<ViewerDeltaEntry> GetPendingDeltas() =>
-        _viewers.Values
-            .Select(v => v.GetPendingDelta())
-            .Where(d => d is not null)
-            .Select(d => d!)
-            .OrderBy(d => d.Username, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-
-    /// <summary>Отметить дельты как отправленные (вызывать только после успешной отправки).</summary>
-    public void MarkDeltasSynced(IEnumerable<ViewerDeltaEntry> deltas)
-    {
-        foreach (var delta in deltas)
+        // Защита от IRC-инъекций: переводы строк в тексте недопустимы в протоколе.
+        var safeText = text.Replace("\r", " ").Replace("\n", " ").Trim();
+        if (safeText.Length > MaxChatMessageLength)
         {
-            if (_viewers.TryGetValue(delta.Username, out var stats))
-            {
-                stats.MarkSynced(delta.SyncedUpToTotal);
-            }
+            safeText = safeText[..MaxChatMessageLength];
+        }
+
+        if (!_config.IsBotWriteEnabled)
+        {
+            Console.WriteLine($"[ReadOnly] Пропущена отправка в чат: {safeText}");
+            return;
+        }
+
+        var writer = _activeWriter;
+        if (writer is null || !IsConnected)
+        {
+            Console.WriteLine($"[Send] Нет соединения с IRC — сообщение не отправлено: {safeText}");
+            return;
+        }
+
+        var normalizedChannel = channel.Trim().TrimStart('#').ToLowerInvariant();
+        if (normalizedChannel.Length == 0)
+        {
+            Console.WriteLine("[Send] Пустое имя канала — отправка пропущена.");
+            return;
+        }
+
+        await _writerLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            // AutoFlush=true у writer: WriteLine сразу уходит в сокет.
+            await writer.WriteLineAsync($"PRIVMSG #{normalizedChannel} :{safeText}").ConfigureAwait(false);
+            Console.WriteLine($"[Send] #{normalizedChannel}: {safeText}");
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+        {
+            // Обрыв произошёл между проверкой соединения и записью: не падаем,
+            // обработает цикл переподключения.
+            Console.WriteLine($"[Send] Не удалось отправить сообщение (соединение оборвалось): {ex.Message}");
+        }
+        finally
+        {
+            _writerLock.Release();
         }
     }
 
@@ -164,7 +172,7 @@ public sealed class TwitchIrcListener
         }
     }
 
-    /// <summary>Одно TCP-соединение: авторизация, JOIN канала, чтение строк до обрыва.</summary>
+    /// <summary>Одно TCP-соединение: авторизация, запрос тегов, JOIN канала, чтение строк до обрыва.</summary>
     private async Task RunConnectionAsync(CancellationToken cancellationToken)
     {
         using var client = new TcpClient();
@@ -183,20 +191,42 @@ public sealed class TwitchIrcListener
 
         async Task SendLineAsync(string line)
         {
-            await writer.WriteLineAsync(line).ConfigureAwait(false);
+            // Протокольные записи (PONG ниже) идут тем же путём, что и PRIVMSG
+            // от обработчиков, — через общий замок, чтобы строки не перемешались.
+            await _writerLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await writer.WriteLineAsync(line).ConfigureAwait(false);
+            }
+            finally
+            {
+                _writerLock.Release();
+            }
         }
-
-        // Анонимный вход Twitch IRC (документация Twitch: justinfan + случайные цифры).
-        var nick = $"justinfan{Random.Shared.Next(10000, 100000)}";
-        await SendLineAsync("PASS SCHMOOPIIE").ConfigureAwait(false);
-        await SendLineAsync($"NICK {nick}").ConfigureAwait(false);
-        await SendLineAsync($"JOIN #{_config.TwitchChannel}").ConfigureAwait(false);
-
-        IsConnected = true;
-        Console.WriteLine($"[IRC] Подключено как {nick}, канал #{_config.TwitchChannel}");
 
         try
         {
+            _activeWriter = writer;
+
+            // Авторизация: аккаунт бота с OAuth, если настроен; иначе аноним justinfan.
+            var useBotAccount = _config.IsBotWriteEnabled;
+            var nick = useBotAccount
+                ? _config.BotUsername
+                : $"justinfan{Random.Shared.Next(10000, 100000)}";
+            var pass = useBotAccount ? _config.BotOAuthToken : "SCHMOOPIIE";
+
+            await SendLineAsync($"PASS {pass}").ConfigureAwait(false);
+            await SendLineAsync($"NICK {nick}").ConfigureAwait(false);
+            // Запрашиваем IRCv3-теги (display-name, badges, mod, subscriber, tmi-sent-ts):
+            // без этого Twitch шлёт голые PRIVMSG без ролей и отображаемых имён.
+            await SendLineAsync("CAP REQ :twitch.tv/tags").ConfigureAwait(false);
+            await SendLineAsync($"JOIN #{_config.TwitchChannel}").ConfigureAwait(false);
+
+            IsConnected = true;
+            Console.WriteLine(useBotAccount
+                ? $"[IRC] Подключено как {nick} (режим записи в чат), канал #{_config.TwitchChannel}"
+                : $"[IRC] Подключено анонимно как {nick} (read-only), канал #{_config.TwitchChannel}");
+
             string? line;
             while ((line = await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false)) is not null)
             {
@@ -220,23 +250,162 @@ public sealed class TwitchIrcListener
                     return;
                 }
 
-                if (TryParsePrivmsg(line, _config.TwitchChannel, out var username, out var message))
+                if (TryParsePrivmsg(line, out var message) && message is not null)
                 {
-                    RecordMessage(username, message);
+                    await DispatchMessageAsync(message, cancellationToken).ConfigureAwait(false);
                 }
                 // Остальные строки (001 Welcome, JOIN/PART-эхо, NOTICE, ROOMSTATE и т.д.) игнорируем:
-                // для статистики нужны только PRIVMSG.
+                // обработчикам нужны только PRIVMSG.
             }
         }
         finally
         {
             IsConnected = false;
+            if (ReferenceEquals(_activeWriter, writer))
+            {
+                _activeWriter = null;
+            }
         }
     }
 
     /// <summary>
-    /// Распарсить строку вида ":nick!nick@host PRIVMSG #channel :текст".
-    /// Возвращает false для любых других строк IRC.
+    /// Раздать сообщение всем обработчикам последовательно, в порядке регистрации.
+    /// Ошибка одного обработчика изолируется: логируется и не мешает остальным
+    /// и приёму сообщений. Отмену (Ctrl+C) пробрасываем наверх.
+    /// </summary>
+    private async Task DispatchMessageAsync(TwitchChatMessage message, CancellationToken cancellationToken)
+    {
+        foreach (var handler in _handlers)
+        {
+            try
+            {
+                await handler.HandleAsync(message, this, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine(
+                    $"[Handler] {handler.GetType().Name} упал на сообщении от {message.Username}: {ex.Message}");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Распарсить строку PRIVMSG в <see cref="TwitchChatMessage"/>.
+    /// Поддерживает необязательный префикс IRCv3-тегов:
+    /// "@display-name=Имя;badges=broadcaster/1,subscriber/12;mod=1;subscriber=0;tmi-sent-ts=1700000000000 :nick!nick@host PRIVMSG #channel :текст".
+    /// Роли: broadcaster/moderator/subscriber — из тегов badges, mod, subscriber;
+    /// если тегов нет, broadcaster дополнительно определяется равенством логина каналу.
+    /// </summary>
+    public static bool TryParsePrivmsg(string line, out TwitchChatMessage? message)
+    {
+        message = null;
+        if (string.IsNullOrEmpty(line))
+        {
+            return false;
+        }
+
+        var rest = line;
+        var tags = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        // Необязательные IRCv3-теги в начале строки: "@k=v;k2=v2 ".
+        if (rest[0] == '@')
+        {
+            var spaceIndex = rest.IndexOf(' ');
+            if (spaceIndex < 0)
+            {
+                return false;
+            }
+
+            foreach (var pair in rest[1..spaceIndex].Split(';', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var eq = pair.IndexOf('=');
+                if (eq > 0)
+                {
+                    tags[pair[..eq]] = UnescapeTagValue(pair[(eq + 1)..]);
+                }
+                else
+                {
+                    tags[pair] = string.Empty;
+                }
+            }
+
+            rest = rest[(spaceIndex + 1)..];
+        }
+
+        // Префикс отправителя: ":nick!nick@host".
+        if (rest.Length == 0 || rest[0] != ':')
+        {
+            return false;
+        }
+
+        var bangIndex = rest.IndexOf('!', StringComparison.Ordinal);
+        if (bangIndex <= 1)
+        {
+            return false;
+        }
+
+        var username = rest[1..bangIndex];
+
+        var privmsgMarker = " PRIVMSG ";
+        var privmsgIndex = rest.IndexOf(privmsgMarker, StringComparison.OrdinalIgnoreCase);
+        if (privmsgIndex < 0)
+        {
+            return false;
+        }
+
+        var targetStart = privmsgIndex + privmsgMarker.Length;
+        var colonIndex = rest.IndexOf(':', targetStart);
+        if (colonIndex < 0)
+        {
+            return false;
+        }
+
+        // Цель вида "#channel " (перед ':' хвостового параметра обычно пробел) — обрезаем оба края.
+        var channel = rest[targetStart..colonIndex].Trim().TrimStart('#').ToLowerInvariant();
+        if (channel.Length == 0)
+        {
+            return false;
+        }
+
+        var text = rest[(colonIndex + 1)..];
+
+        var displayName = tags.TryGetValue("display-name", out var tagDisplayName) && tagDisplayName.Length > 0
+            ? tagDisplayName
+            : username;
+
+        var badges = tags.TryGetValue("badges", out var tagBadges) ? tagBadges : string.Empty;
+        var isBroadcaster = HasBadge(badges, "broadcaster")
+            || string.Equals(username, channel, StringComparison.OrdinalIgnoreCase);
+        var isModerator = HasBadge(badges, "moderator")
+            || tags.TryGetValue("mod", out var mod) && mod == "1";
+        var isSubscriber = HasBadge(badges, "subscriber")
+            || tags.TryGetValue("subscriber", out var subscriber) && subscriber == "1";
+
+        // tmi-sent-ts — миллисекунды с эпохи; без тега берём момент парсинга.
+        var timestampUtc = tags.TryGetValue("tmi-sent-ts", out var sentTs)
+            && long.TryParse(sentTs, NumberStyles.Integer, CultureInfo.InvariantCulture, out var millis)
+            ? DateTimeOffset.FromUnixTimeMilliseconds(millis)
+            : DateTimeOffset.UtcNow;
+
+        message = new TwitchChatMessage(
+            Channel: channel,
+            Username: username,
+            DisplayName: displayName,
+            Message: text,
+            TimestampUtc: timestampUtc,
+            IsBroadcaster: isBroadcaster,
+            IsModerator: isModerator,
+            IsSubscriber: isSubscriber);
+        return true;
+    }
+
+    /// <summary>
+    /// Совместимость со старой сигнатурой парсера (ник + текст).
+    /// Новый код должен использовать <see cref="TryParsePrivmsg(string, out TwitchChatMessage?)"/>.
     /// </summary>
     public static bool TryParsePrivmsg(
         string line,
@@ -247,97 +416,70 @@ public sealed class TwitchIrcListener
         username = string.Empty;
         message = string.Empty;
 
-        if (string.IsNullOrEmpty(line) || line[0] != ':')
+        if (!TryParsePrivmsg(line, out var parsed) || parsed is null
+            || !string.Equals(parsed.Channel, channel, StringComparison.OrdinalIgnoreCase))
         {
             return false;
         }
 
-        var bangIndex = line.IndexOf('!', StringComparison.Ordinal);
-        if (bangIndex <= 1)
-        {
-            return false;
-        }
-
-        username = line[1..bangIndex];
-
-        var marker = $" PRIVMSG #{channel} :";
-        var markerIndex = line.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
-        if (markerIndex < 0)
-        {
-            return false;
-        }
-
-        message = line[(markerIndex + marker.Length)..];
+        username = parsed.Username;
+        message = parsed.Message;
         return true;
     }
 
-    /// <summary>Обновить статистику по одному сообщению и вывести живой лог + редкую сводку.</summary>
-    private void RecordMessage(string username, string message)
+    /// <summary>Есть ли бейдж вида "name/level" в теге badges ("broadcaster/1,subscriber/12").</summary>
+    private static bool HasBadge(string badges, string badgeName)
     {
-        var nowUtc = DateTimeOffset.UtcNow;
-
-        var stats = _viewers.GetOrAdd(username, name => new ViewerSessionStats(name, nowUtc));
-        stats.RecordMessage(nowUtc);
-        Interlocked.Increment(ref _totalMessages);
-
-        CountWords(message);
-        TrackMinuteBucket(username, nowUtc);
-
-        Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] <{username}>: {message}");
-
-        // Мини-сводка не чаще раза в минуту, чтобы не засорять лог.
-        if (nowUtc - _lastSummaryPrintedUtc >= SummaryInterval)
+        if (badges.Length == 0)
         {
-            _lastSummaryPrintedUtc = nowUtc;
-            PrintSummary();
+            return false;
         }
-    }
 
-    /// <summary>Считать частоту слов/смайлов: токены длиннее 1 символа, без ссылок.</summary>
-    private void CountWords(string message)
-    {
-        foreach (var rawToken in message.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+        foreach (var badge in badges.Split(',', StringSplitOptions.RemoveEmptyEntries))
         {
-            var token = rawToken.Trim();
-            if (token.Length < 2
-                || token.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
-                || token.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            var slash = badge.IndexOf('/');
+            var name = slash >= 0 ? badge[..slash] : badge;
+            if (string.Equals(name, badgeName, StringComparison.OrdinalIgnoreCase))
             {
-                continue;
-            }
-
-            // Чисто буквенные токены нормализуем в нижний регистр ("GG" и "gg" — одно слово),
-            // смайлы Twitch (Kappa, LUL) и эмодзи считаем как есть.
-            var key = token.All(char.IsLetter) ? token.ToLowerInvariant() : token;
-            _wordCounts.AddOrUpdate(key, 1, (_, count) => count + 1);
-        }
-    }
-
-    /// <summary>Добавить зрителя в минутный бакет и обновить пик уникальных чаттеров.</summary>
-    private void TrackMinuteBucket(string username, DateTimeOffset nowUtc)
-    {
-        var minuteKey = nowUtc.UtcDateTime.ToString("yyyyMMddHHmm");
-        var bucket = _minuteBuckets.GetOrAdd(minuteKey, _ => new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase));
-        bucket.TryAdd(username, 0);
-
-        var count = bucket.Count;
-        int peak;
-        while (count > (peak = Volatile.Read(ref _peakUniqueChatters)))
-        {
-            if (Interlocked.CompareExchange(ref _peakUniqueChatters, count, peak) == peak)
-            {
-                break;
+                return true;
             }
         }
+
+        return false;
     }
 
-    private void PrintSummary()
+    /// <summary>
+    /// Экранирование IRCv3: "\s" → пробел, "\:" → ';', "\\" → '\',
+    /// "\r" → CR, "\n" → LF (порядок и обратные слэши обрабатываются в один проход).
+    /// </summary>
+    private static string UnescapeTagValue(string value)
     {
-        var snapshot = CreateSnapshot();
-        Console.WriteLine(
-            $"[Сводка] Сообщений за стрим: {snapshot.TotalMessages}, " +
-            $"уникальных чаттеров: {snapshot.UniqueChatters}, " +
-            $"пик/мин: {snapshot.PeakUniqueChatters}, " +
-            $"топ: {string.Join(", ", snapshot.TopWords.Take(3).Select(kv => $"{kv.Key}×{kv.Value}"))}");
+        if (!value.Contains('\\'))
+        {
+            return value;
+        }
+
+        var builder = new StringBuilder(value.Length);
+        for (var i = 0; i < value.Length; i++)
+        {
+            if (value[i] == '\\' && i + 1 < value.Length)
+            {
+                builder.Append(value[++i] switch
+                {
+                    's' => ' ',
+                    ':' => ';',
+                    '\\' => '\\',
+                    'r' => '\r',
+                    'n' => '\n',
+                    var other => other
+                });
+            }
+            else
+            {
+                builder.Append(value[i]);
+            }
+        }
+
+        return builder.ToString();
     }
 }

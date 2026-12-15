@@ -113,7 +113,7 @@ public sealed class StreamSessionSummary
 
     /// <summary>
     /// Пик уникальных чаттеров: максимум distinct-зрителей за любую одну минуту сессии
-    /// (скользящая точность — по календарным минутным бакетам, см. TwitchIrcListener).
+    /// (скользящая точность — по календарным минутным бакетам, см. StatsMessageHandler).
     /// </summary>
     public int PeakUniqueChatters { get; init; }
 
