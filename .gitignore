@@ -1,0 +1,27 @@
+# .NET / C#
+bin/
+obj/
+out/
+publish/
+artifacts/
+*.user
+*.suo
+TestResults/
+*.trx
+
+# JetBrains Rider / Visual Studio
+.idea/
+.vs/
+*.sln.DotSettings.user
+
+# Секреты и локальные настройки (НЕ коммитить!)
+.env
+appsettings.Development.json
+appsettings.Local.json
+
+# Локальные резервные копии статистики
+session_backup.json
+
+# Прочее
+*.log
+.DS_Store

@@ -1,0 +1,104 @@
+# PROJECT_STATUS — twitch-chat-tracker
+
+## Назначение
+
+Консольный бот на C# / .NET: в анонимном read-only режиме подключается к публичному
+Twitch IRC (`irc.chat.twitch.tv:6667`), считает активность чата в памяти во время
+стрима и периодически сбрасывает статистику в Supabase (PostgreSQL через PostgREST RPC).
+Запуск — только на время стримов, локально на ПК или телефоне (Android/Termux).
+
+## Архитектура
+
+```
+Twitch IRC (irc.chat.twitch.tv:6667)
+   │  PRIVMSG строки, PING -> PONG
+   ▼
+Services/TwitchIrcListener.cs ──► ConcurrentDictionary<string, ViewerSessionStats>
+   │                                + счётчики слов/смайлов, минутные бакеты пика
+   │  GetPendingDeltas() / CreateSnapshot()
+   ▼
+Services/SupabaseSyncService.cs ──► PostgREST RPC (HttpClient, apikey + Bearer)
+   │                                  record_viewer_activity / upsert_stream_session
+   ▼
+Supabase (PostgreSQL)                или, в DryRun-режиме, session_backup.json
+```
+
+- `Program.cs` — точка входа: загрузка конфига, запуск слушателя, `PeriodicTimer`-
+  цикл синхронизации, обработка Ctrl+C с финальным flush.
+- `Configuration/BotConfig.cs` — настройки из переменных окружения и локального
+  `.env` (собственный мини-парсер, без зависимостей; env перекрывает `.env`).
+- `Models/ChatStatsModels.cs` — модели сессии зрителя и сводки сессии стрима,
+  включая механизм дельт (`LastSyncedCount`).
+- `Services/TwitchIrcListener.cs` — TCP/IRC-клиент на чистом BCL: `PASS SCHMOOPIIE`,
+  `NICK justinfanXXXXX`, `JOIN`, авто-`PONG`, парсинг `PRIVMSG`, живой лог в консоль,
+  мини-сводка раз в минуту, reconnect с экспоненциальной паузой 1с→60с.
+- `Services/SupabaseSyncService.cs` — раз в `FLUSH_INTERVAL_SECONDS` отправляет дельты
+  и сводку сессии; при отсутствии настроек Supabase пишет DryRun-бэкап
+  `session_backup.json`; сетевые ошибки не роняют процесс (дельты уйдут позже).
+
+Только стандартная библиотека .NET: сторонних пакетов нет, поэтому проект
+собирается и запускается в Termux и в self-contained режиме.
+
+## Структура классов
+
+| Класс | Ответственность |
+|---|---|
+| `BotConfig` | Канал, URL/ключ Supabase, интервал flush, `AUTO_EXIT_WHEN_OFFLINE`; чтение env + `.env` |
+| `ViewerSessionStats` | Ник, `MessageCount`, `FirstSeenUtc`/`LastSeenUtc`, счётчик отправленного; потокобезопасно (Interlocked) |
+| `ViewerDeltaEntry` | Прирост сообщений зрителя с прошлого flush (то, что уходит в RPC) |
+| `StreamSessionSummary` | ID и дата сессии, канал, всего сообщений, уникальных чаттеров, пик/мин, топ слов (JSONB) |
+| `TwitchIrcListener` | Подключение/переподключение к IRC, парсинг PRIVMSG, словарь статистики, частота слов, живой лог |
+| `SupabaseSyncService` | PostgREST-вызовы RPC, DryRun-бэкап, пометка дельт только после успешной отправки |
+
+## Схема Supabase (`supabase_schema.sql`)
+
+Выполняется вручную в Supabase SQL Editor (идемпотентна).
+
+- **`chat_viewer_stats`** — ник (PK, lower-case), `total_messages`,
+  `streams_attended`, `current_streak`, `longest_streak`, `last_stream_date`,
+  `first_seen_at`, `last_seen_at`, `updated_at`.
+- **`chat_stream_sessions`** — `id` (UUID сессии из приложения, PK), `channel`,
+  `session_date`, `started_at`, `ended_at`, `total_messages`, `unique_chatters`,
+  `peak_unique_chatters`, `top_words` (JSONB), timestamps.
+- **RPC `record_viewer_activity(p_username, p_message_delta, p_stream_date, p_seen_at)`** —
+  атомарная (с блокировкой строки) прибавка счётчиков и пересчёт стрика:
+  новый день подряд → streak+1 и attended+1; тот же день → streak без изменений;
+  перерыв > дня → streak=1. Для нового зрителя создаёт строку (стрим=1, streak=1).
+- **RPC `upsert_stream_session(...)`** — создание/обновление сводки сессии по её id.
+- RLS включён: чтение разрешено `anon/authenticated/service_role`, прямая запись —
+  только `service_role`; RPC — `SECURITY DEFINER`, доступны по ключу бота.
+
+## Конфигурация
+
+Шаблон — `.env.example` → скопировать в `.env` (не коммитить):
+
+- `TWITCH_CHANNEL=neromorwolfy`
+- `SUPABASE_URL`, `SUPABASE_KEY` (или `SUPABASE_SERVICE_ROLE_KEY` / `SUPABASE_ANON_KEY`)
+- `FLUSH_INTERVAL_SECONDS=120`
+- `AUTO_EXIT_WHEN_OFFLINE=false`
+
+Если URL/ключ не заполнены или шаблонные — DryRun: консольный лог
+`[DryRun] Сводка готова к отправке: ...` + `session_backup.json`.
+
+## Статус разработки
+
+- [x] Git-репозиторий инициализирован, `.gitignore` для .NET/Rider/секретов
+- [x] `AGENTS.md`, `.env.example`, этот файл
+- [x] Конфиг из env/`.env` без сторонних зависимостей
+- [x] IRC-клиент: анонимный вход, PING/PONG, парсинг PRIVMSG, reconnect с паузой
+- [x] Статистика в памяти: сообщения, уникальные, пик/мин, топ слов/смайлов
+- [x] Синхронизация в Supabase через PostgREST RPC + DryRun-бэкап
+- [x] SQL-схема: таблицы зрителей/сессий, RPC прибавки и стрика, RLS и гранты
+- [x] Ctrl+C с финальной отправкой, `dotnet build` без ошибок и предупреждений
+- [ ] Выполнить `supabase_schema.sql` в своём Supabase-проекте
+- [ ] Заполнить `.env` реальными `SUPABASE_URL` / `SUPABASE_KEY`
+- [ ] Первый живой прогон на реальном стриме и сверка строк в таблицах
+
+## Известные ограничения
+
+- Сырой IRC не сообщает, идёт ли стрим: `AUTO_EXIT_WHEN_OFFLINE=true` означает
+  лишь «не переподключаться после обрыва IRC», а не «стрим офлайн»
+  (для офлайн-детекта нужен Twitch API с OAuth).
+- Пик уникальных чаттеров — по календарным минутным бакетам, не скользящее окно.
+- Отправка дельт — по одному RPC-запросу на зрителя за flush (TODO про batch-RPC
+  в `supabase_schema.sql` и `SupabaseSyncService`); для обычного чата этого достаточно.
